@@ -80,7 +80,7 @@ def test_the_agent_swaps_the_model_for_the_task(monkeypatch):
     base = ChatOllama(model="llama3.2:3b", format="json", temperature=0.3)
     routed = a._route_model(base, "fix_tests")
     assert routed.model == "qwen3.5:9b" and routed.format == "json" and routed.temperature == 0.3
-    assert routed.reasoning is False and routed.num_ctx == 4096
+    assert routed.reasoning is True and routed.num_ctx == 4096                  # code thinks first (2026-10-29)
     assert a._route_model(base, "fix_tests") is routed                          # reused, not rebuilt
     assert a._route_model(base, "chat") is base and a.last_routed_model == "llama3.2:3b"
 
@@ -95,3 +95,43 @@ def test_routing_off_or_non_ollama_models_are_left_alone(monkeypatch):
     monkeypatch.setenv("TOM_MODEL_ROUTING", "0")
     m = ChatOllama(model="llama3.2:3b")
     assert a._route_model(m, "fix_tests") is m
+
+
+# ── owner request 2026-10-29: no token caps locally, think where it helps, a model per kind of task ──
+def test_local_answers_have_no_token_cap(monkeypatch):
+    from langchain_ollama import ChatOllama
+    from agent import TomAgent
+    monkeypatch.setenv("TOM_MODEL_ROUTING", "1")
+    monkeypatch.delenv("TOM_LOCAL_MAX_TOKENS", raising=False)
+    monkeypatch.setattr(mr, "choose", lambda task, cur: mr.Choice(cur, mr.category(task), None, "test"))
+    a = TomAgent.__new__(TomAgent)
+    capped = ChatOllama(model="llama3.2:3b", num_predict=256)            # the old chat slot
+    assert a._route_model(capped, "chat").num_predict == -1
+    monkeypatch.setenv("TOM_LOCAL_MAX_TOKENS", "900")
+    assert a._route_model(capped, "chat").num_predict == 900
+
+
+def test_thinking_is_on_for_reasoning_and_code_only(monkeypatch):
+    from langchain_ollama import ChatOllama
+    from agent import TomAgent
+    monkeypatch.setenv("TOM_MODEL_ROUTING", "1")
+    monkeypatch.setattr(mr, "choose", lambda task, cur: mr.Choice("qwen3:8b", mr.category(task), None, "test"))
+    a = TomAgent.__new__(TomAgent)
+    base = ChatOllama(model="qwen3:8b", reasoning=False)
+    assert a._route_model(base, "analysis").reasoning is True
+    assert a._route_model(base, "fix_tests").reasoning is True
+    assert a._route_model(base, "whatsapp_extract").reasoning is False   # structured: straight answer
+    monkeypatch.setenv("TOM_THINK_CHAT", "1")
+    assert a._route_model(base, "chat").reasoning is True
+
+
+def test_vision_work_gets_a_model_that_can_see(monkeypatch):
+    for kind in ("GAME", "SCREEN", "MESSAGING"):
+        monkeypatch.delenv(f"TOM_MODEL_{kind}", raising=False)
+    both = ["qwen3.5:4b", "qwen3.5:9b"]
+    assert mr.vision_for("game", installed=both, admit=lambda m: True) == "qwen3.5:4b"
+    assert mr.vision_for("messaging", installed=["qwen3.5:9b"], admit=lambda m: True) == "qwen3.5:9b"
+    assert mr.vision_for("screen", installed=both, admit=lambda m: m != "qwen3.5:4b") == "qwen3.5:9b"
+    assert mr.vision_for("screen", installed=[], admit=lambda m: True) == ""
+    monkeypatch.setenv("TOM_MODEL_GAME", "llava:7b")
+    assert mr.vision_for("game", installed=both) == "llava:7b"

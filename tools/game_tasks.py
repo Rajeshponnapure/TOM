@@ -102,7 +102,55 @@ def _size(task: str, default: int, lo: int = 3, hi: int = 31) -> int:
     return default
 
 
-def minecraft_plan(task: str) -> Optional[Plan]:
+# What TOM can build in Minecraft (its "feature catalog" for the decision model). Each key is a word the
+# planner below understands; the description is what Laya compares the owner's request against.
+BUILDABLE = {
+    "house": "a house, home, hut, cabin, shelter or base to live in, with walls, roof, door and windows",
+    "tower": "a tall tower, lookout, watchtower or spire you can climb",
+    "wall": "a wall, fence line, barrier or defensive wall",
+    "bridge": "a bridge or walkway across water or a gap",
+    "pool": "a pool, pond, fountain or water feature",
+    "pyramid": "a pyramid, ziggurat or stepped monument",
+    "platform": "a platform, floor, foundation, island or flat area",
+}
+MATERIAL_CHOICES = {
+    "wood": "wooden planks: cosy, rustic, cabin, natural, warm",
+    "stone": "plain stone: simple, sturdy, grey",
+    "cobblestone": "cobblestone: rough, medieval, old",
+    "brick": "red bricks: classic, town house, chimney",
+    "glass": "glass: see-through, modern, windows",
+    "quartz": "white quartz: clean, modern, luxury, white",
+    "stone brick": "stone bricks: castle, fortress, strong",
+    "sandstone": "sandstone: desert, egyptian, sand",
+    "gold": "gold blocks: shiny, rich, golden",
+    "diamond": "diamond blocks: precious, blue, expensive",
+    "obsidian": "obsidian: dark, black, blast-proof",
+    "concrete": "white concrete: smooth, minimal, modern",
+}
+
+
+def laya_build_words(task: str) -> str:
+    """For a build request the planner doesn't recognise ("make a lookout out of something castle-like"),
+    Laya (tom_core.decide) picks the closest buildable structure and, if none is named, the block
+    material, from the catalogs above. Returns the words to add to the task ("tower stone brick"), or ""
+    when Laya is off or unsure."""
+    from tom_core import decide
+    words = []
+    d = decide.choose(f"Minecraft build request: {task}", "Which of these can be built to satisfy the request?",
+                      BUILDABLE, context="minecraft:structure", min_conf=0.3)
+    if not d:
+        return ""
+    words.append(d.choice)
+    if _material(task, "") == "":
+        m = decide.choose(f"Minecraft build request: {task}. Structure: {d.choice}.",
+                          "Which block material fits this request best?", MATERIAL_CHOICES,
+                          context="minecraft:material", min_conf=0.3)
+        if m:
+            words.append(m.choice)
+    return " ".join(words)
+
+
+def minecraft_plan(task: str, _laya: bool = True) -> Optional[Plan]:
     """Bedrock commands for a task, all relative to the player (~), built just in front (+x/+z)."""
     t = task.lower().strip()
     if re.search(r"\b(build|make|create|construct)\b", t):
@@ -156,6 +204,15 @@ def minecraft_plan(task: str) -> Optional[Plan]:
             m = _material(t, "stone")
             return Plan("Minecraft", task, [f"/fill ~-{n // 2} ~-1 ~-{n // 2} ~{n // 2} ~-1 ~{n // 2} {m}"],
                         f"a {n}x{n} platform under you", "fill")
+        # no structure the planner knows: let the decision model map the request onto the catalog
+        # ("build a lookout" → tower). "make it day" / "make it creative" have no build noun and fall through.
+        if _laya and not re.search(r"\b(day|night|creative|survival|adventure|rain|clear|sunny|peaceful)\b", t):
+            extra = laya_build_words(task)
+            if extra:
+                plan = minecraft_plan(f"build a {extra} {task}", _laya=False)
+                if plan is not None:
+                    plan.summary += f" (I chose this from what I can build: {extra})"
+                    return plan
         # no structure named ("make it day", "make it creative"): fall through to the other intents below
     if re.search(r"\b(find|locate|search for|look for|where is|go to|take me to|teleport to)\b", t):
         go = bool(re.search(r"\b(go to|take me|teleport|travel)\b", t))

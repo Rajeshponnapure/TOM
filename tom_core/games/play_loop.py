@@ -244,9 +244,16 @@ class GamePlayer:
         if self.turn % 4:                                   # one attempt every ~1s, not every tick
             return Action()
         seen = (obs.text or "").lower()
-        for word in self.prof.click_words:
-            if word in seen:
-                return Action(click=word, note=f"tapped '{word}'")
+        present = [w for w in self.prof.click_words if w in seen]
+        if len(present) > 1:
+            from tom_core import decide
+            d = decide.choose(f"Game: {self.game}. The screen shows: {(obs.text or '')[:600]}",
+                              "Which of these buttons should be tapped now to make progress in the game?",
+                              present, context=f"game:{self.game}:tap")
+            if d:
+                return Action(click=d.choice, note=f"tapped '{d.choice}' (Laya, {d.confidence:.0%} sure)")
+        if present:
+            return Action(click=present[0], note=f"tapped '{present[0]}'")
         return Action(click="centre", note="no button word on screen — tapped the middle")
 
     def _burst_key(self, now: float) -> str:
@@ -345,15 +352,28 @@ class PlaySession:
         self.tick, self.ocr_every, self.max_attempts = tick, ocr_every, max_attempts
         self.stop, self.clock = stop, clock
         self._dead_ticks = 0
+        self._picks: Dict[tuple, Optional[str]] = {}         # Laya's menu choices, per screen text
         # production reads the screen in the background so OCR never stalls the play loop
         self.reader = AsyncReader(backend.text, ocr_every) if async_ocr else None
 
-    def _click_words(self, words: Tuple[str, ...], text: str) -> Optional[str]:
+    def _click_words(self, words: Tuple[str, ...], text: str, why: str = "") -> Optional[str]:
+        """The on-screen word to click. When several known words are visible, Laya (tom_core.decide) picks
+        the one that serves the goal — "Continue" vs "New Game" vs "Settings" — and the first-listed word
+        is the fallback when Laya is off or unsure. Cached per screen so the 4 Hz loop asks once."""
         seen = (text or "").lower()
-        for word in words:
-            if word in seen:
-                return word
-        return None
+        present = [w for w in words if w in seen]
+        if len(present) <= 1:
+            return present[0] if present else None
+        key = (seen[:400], tuple(present), why)
+        if key in self._picks:
+            return self._picks[key]
+        from tom_core import decide
+        d = decide.choose(f"Game: {self.game}. Goal: {self.goal.text}. The screen shows: {text[:600]}",
+                          why or "Which of these on-screen options should be clicked to get on with the goal?",
+                          present, context=f"game:{self.game}:{why or 'menu'}")
+        pick = d.choice if d else present[0]
+        self._picks[key] = pick
+        return pick
 
     def run(self) -> SessionResult:
         result = SessionResult(game=self.game, goal=self.goal.text, goal_kind=self.goal.kind)
@@ -446,18 +466,19 @@ class PlaySession:
             if self.prof.kind == "turnbased" or (self.prof.kind in keyed and not (obs.text or "").strip()):
                 return self.player.act(obs, frame, now)
         if obs.state in ("menu", "static"):
-            word = self._click_words(MENU_WORDS, obs.text)
+            word = self._click_words(MENU_WORDS, obs.text, "Which menu option starts or continues playing toward the goal?")
             # the button if it can be clicked, Enter if it can't — the backend skips the keys on a hit
             return Action(tap={"ENTER"}, click=word,
                           note=f"clicked '{word}'" if word else "pressed Enter to leave the menu")
         if obs.state == "paused":
-            word = self._click_words(("resume", "continue", "back to game"), obs.text)
+            word = self._click_words(("resume", "continue", "back to game"), obs.text, "Which option returns to the game?")
             return Action(tap={"ESC"}, click=word, note="resumed the game")
         if obs.state == "dead":
             self._dead_ticks += 1
             # A tapped game's buttons are clickable; a PC game's death overlay wants a key. Clicking text
             # there looks like it worked and changes nothing — seen live on Viper (17 clicks, still dead).
-            word = self._click_words(DEATH_WORDS, obs.text) if self.prof.kind == "turnbased" else None
+            word = (self._click_words(DEATH_WORDS, obs.text, "Which option starts playing again after losing?")
+                    if self.prof.kind == "turnbased" else None)
             if word:
                 return Action(click=word, note=f"tapped '{word}' to go again")
             key = "ESC" if self._dead_ticks % 4 == 0 else "ENTER"      # try the other key if Enter fails

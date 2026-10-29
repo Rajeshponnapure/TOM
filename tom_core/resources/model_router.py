@@ -10,7 +10,15 @@ Preference order comes from measurements on the owner's laptop (RTX 5060 8 GB, 2
 docs/benchmarks/model-routing.md): quality on TOM's own kinds of work first, then speed.
 
     TOM_MODEL_ROUTING=0          off — every call uses the model it was given
-    TOM_MODEL_CODE=<name>        pin a category (CODE, WRITING, REASONING, STRUCTURED, CHAT)
+    TOM_MODEL_CODE=<name>        pin a category (CODE, WRITING, REASONING, STRUCTURED, CHAT,
+                                 GAME, SCREEN, MESSAGING)
+    TOM_THINK_<CATEGORY>=1|0     let that kind of work think first (default: reasoning and code)
+    TOM_LOCAL_MAX_TOKENS=<n>     cap local answers (default: unlimited, -1)
+
+Owner request 2026-10-29: local models run without token limits, think where it helps, answer fast,
+and use the model that suits the task — games, simple chat, app control and messaging each their own.
+Thinking costs time before the first visible word, so it is on for reasoning and code (quality) and
+off for chat, extraction and the real-time loops (games, screen control), where seconds matter.
 """
 from __future__ import annotations
 
@@ -40,10 +48,72 @@ PREFERENCES: Dict[str, List[str]] = {
     "structured": list(_HEAVY),
     "chat": ["llama3.2:3b", "qwen3.5:4b", "qwen3:8b"],
 }
+# Kinds of work done by LOOKING at the screen: they need a model with vision. Measured 2026-10-29 on the
+# RTX 5060 with a WhatsApp screen (896 px + control list): qwen3.5:4b ~7 s/decision; qwen3.5:9b slower and
+# usually over the GPU budget after the 1 GB reserve — so 4b first everywhere. The game loop asks it only
+# every ~1 s in the background (tools.game_autopilot.VisionExplorer), so play never waits on it.
+VISION_PREFERENCES: Dict[str, List[str]] = {
+    "game": ["qwen3.5:4b", "qwen3.5:9b"],
+    "screen": ["qwen3.5:4b", "qwen3.5:9b"],
+    "messaging": ["qwen3.5:4b", "qwen3.5:9b"],
+}
+# Thinking is worth its delay here (overridable per category with TOM_THINK_<CATEGORY>).
+THINKING = {"reasoning", "code"}
+UNLIMITED = -1
+
 # Categories where waiting for a CPU/GPU split is worth it. None by default; a pinned model may always split.
 SPLIT_OK: set = set()
 # Quick work that should reuse a capable model already in GPU memory instead of forcing a swap.
 STICKY = {"chat"}
+
+
+def local_max_tokens() -> int:
+    """The answer-length cap for LOCAL models: unlimited (-1) unless TOM_LOCAL_MAX_TOKENS sets one."""
+    raw = os.environ.get("TOM_LOCAL_MAX_TOKENS", "").strip()
+    try:
+        value = int(raw) if raw else UNLIMITED
+    except ValueError:
+        value = UNLIMITED
+    return value if value > 0 else UNLIMITED
+
+
+def thinks(cat: str) -> bool:
+    """Should a thinking-capable model think before answering this kind of work?"""
+    raw = os.environ.get(f"TOM_THINK_{cat.upper()}", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return cat in THINKING
+
+
+def can_think(model: str) -> bool:
+    return bool(re.search(r"qwen3|deepseek-r1|gpt-oss|magistral", model or "", re.I))
+
+
+def vision_for(kind: str, *, installed: Optional[List[str]] = None, admit: Optional[Callable] = None) -> str:
+    """The vision model for "game", "screen" or "messaging" work: pinned (TOM_MODEL_<KIND>), else the first
+    preferred model that is installed and fits the GPU now, else any installed vision model, else ""."""
+    kind = kind if kind in VISION_PREFERENCES else "screen"
+    pinned = os.environ.get(f"TOM_MODEL_{kind.upper()}", "").strip()
+    if pinned:
+        return pinned
+    if installed is None:
+        from tom_core import vision
+        installed = vision.installed_vision_models()
+    if admit is None:
+        def admit(m):
+            try:
+                from tom_core.resources import llm_admission as la
+                a = la.admit(m, "chat")
+                return a.model == m and a.decision in ("gpu", "smaller_context", "unmeasured")
+            except Exception:
+                return True
+    for m in VISION_PREFERENCES[kind]:
+        if m in installed and admit(m):
+            return m
+    pref = [m for m in VISION_PREFERENCES[kind] if m in installed]
+    return (pref or list(installed) or [""])[0]
 
 
 def enabled() -> bool:

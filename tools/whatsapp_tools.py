@@ -547,7 +547,10 @@ class WhatsAppTools:
             native_result = await self.send_message_native(contact_name, message, confirm=confirm)
             if native_result.get("sent") or mode == "desktop" or native_result.get("status") == "needs_input":
                 return native_result
-            logger.info("WhatsApp Desktop did not send (%s); trying WhatsApp Web.", native_result.get("message"))
+            logger.info("WhatsApp Desktop did not send (%s); trying it on screen.", native_result.get("message"))
+            screen = await self._send_on_screen(contact_name, message)
+            if screen is not None:
+                return screen
         try:
             web_result = await self.send_message_web(contact_name, message)
         except Exception as exc:
@@ -556,6 +559,26 @@ class WhatsAppTools:
             web_result["message"] = (f"Both WhatsApp Desktop and Web failed. Desktop: {native_result.get('message')} "
                                      f"Web: {web_result.get('message')}")
         return web_result
+
+    async def _send_on_screen(self, contact_name: str, message: str) -> Optional[Dict[str, Any]]:
+        """Second desktop route: the screen agent works WhatsApp by sight (UI Automation + OCR, Laya, the vision
+        model) and asks before pressing Send. None when it can't run here or failed before sending, so the
+        caller may still try WhatsApp Web."""
+        if os.environ.get("TOM_DISABLE_UI_AUTOMATION") == "1" or not self._is_windows():
+            return None
+        try:
+            from tom_core.computer_use.agent import run_task
+            res = await asyncio.to_thread(run_task, f"Send the message \"{message}\" to {contact_name} in WhatsApp. "
+                                                    f"Open the chat named exactly {contact_name}; if several chats "
+                                                    f"match, ask which one.", "WhatsApp")
+        except Exception as exc:
+            logger.info("WhatsApp on-screen route unavailable: %s", exc)
+            return None
+        if res.get("status") in ("success", "needs_input", "cancelled"):
+            res["sent"] = res.get("status") == "success"
+            res["via"] = "screen"
+            return res
+        return None
 
     async def open_whatsapp(self) -> Dict[str, Any]:
         """Open WhatsApp Desktop if installed, otherwise WhatsApp Web (any OS)."""

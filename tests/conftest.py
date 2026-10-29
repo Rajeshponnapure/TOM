@@ -26,6 +26,8 @@ if not os.environ.get("TOM_WORKSPACE_DIR"):
 # Tests must never reach into the owner's real apps (WhatsApp Desktop is read through UI
 # Automation since 2026-10-21); a test that needs it injects a fake instead.
 os.environ["TOM_DISABLE_UI_AUTOMATION"] = "1"
+# never load the real Laya decision model (1.6 GB, CPU) in tests; tests that need it inject a fake
+os.environ["TOM_LAYA"] = "0"
 os.environ.setdefault("TOM_LLM_ADMISSION", "0")         # no nvidia-smi / Ollama probing in unit tests
 os.environ.setdefault("TOM_MODEL_ROUTING", "0")         # model routing is tested with injected sizes/admission
 os.environ["TOM_NO_AUTO_OPEN"] = "1"          # created documents never pop up on the owner's screen

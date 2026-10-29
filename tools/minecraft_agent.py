@@ -214,7 +214,12 @@ class MinecraftAgent:
         if screen == "main_menu":
             self.click(ui.find(items, "Play"))
             return act("click", "Play")
-        existing = ui.find([it for it in items if it.box[1] > frame.shape[0] * 0.2], goal.world, threshold=0.85)             if screen in ("worlds_list", "create_menu") and not self.done.get("created") else None
+        existing = None
+        if screen in ("worlds_list", "create_menu") and not self.done.get("created"):
+            listed = [it for it in items if it.box[1] > frame.shape[0] * 0.2]
+            existing = ui.find(listed, goal.world, threshold=0.85) or next(
+                (it for it in listed if ui.score(it.text, "Create new world") < 0.8 and self.same_world(it.text, goal.world)),
+                None)
         if existing is not None and ui.score(existing.text, "Create new world") < 0.8:
             self.click(existing)                          # the world already exists: open it, don't make a twin
             self.done.update(name=True, mode=True, cheats=True, created=True, reopened=True)
@@ -245,7 +250,42 @@ class MinecraftAgent:
             target = ui.find([it for it in items if it.kind == "button"], *ACCEPT, threshold=0.85) or ui.find(items, *ACCEPT)
             self.click(target)
             return act("click", target.text)
+        # A screen the rules don't know: Laya (tom_core.decide) picks the button that gets closer to the goal.
+        pick = self.laya_pick(items, goal, screen)
+        if pick is not None:
+            self.click(pick)
+            return act("click", f"{pick.text} (Laya's choice on an unfamiliar screen)")
         return act("none", "no screen I recognise")
+
+    def laya_pick(self, items: List[ui.Item], goal: Goal, screen: str) -> Optional[ui.Item]:
+        """The button Laya thinks leads toward `goal` on this screen, or None (Laya off/unsure, no buttons).
+        A button already pressed twice in a row without effect is not offered again."""
+        from tom_core import decide
+        recent = {t.detail.split(" (")[0] for t in self.trace[-2:] if t.action == "click"}
+        buttons = [it for it in items if it.kind == "button" and len(it.text) > 1 and it.text not in recent]
+        if not buttons:
+            return None
+        aim = (f"get into the {goal.mode} world named '{goal.world}'" + (" (it must already exist)" if goal.must_exist
+                                                                          else ", creating it if it doesn't exist"))
+        d = decide.choose(f"Minecraft screen ({screen}). Visible text: {', '.join(ui.labels(items))[:700]}",
+                          f"Which button should be clicked next to {aim}?",
+                          {b.text: b.text for b in buttons}, context="minecraft:menu")
+        return next((b for b in buttons if d and b.text == d.choice), None)
+
+    @staticmethod
+    def same_world(label: str, world: str) -> bool:
+        """Is this list entry the world we were asked for? A clear name match decides; a borderline one
+        (OCR misreads like 'test sever 1') is put to Laya as a yes/no question."""
+        score = ui.score(label, world)
+        if score >= 0.85:
+            return True
+        if score < 0.6:
+            return False
+        from tom_core import decide
+        p = decide.yes_no(f"World list entry: '{label}'. Requested world: '{world}'. The entry was read by OCR "
+                          "and may contain small misreadings.", "Is this list entry the requested world?",
+                          context="minecraft:world_match")
+        return p is not None and p >= 0.7
 
     @staticmethod
     def selected(frame, item: ui.Item) -> bool:

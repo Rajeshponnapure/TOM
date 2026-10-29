@@ -90,3 +90,7 @@ mss==9.0.2
 
 # Windows .lnk shortcuts → the game they launch (BlueStacks / Steam / Epic links; tools/game_library)
 pywin32==312; sys_platform == "win32"
+
+# Laya: the fast "System 1" decision model (tom_core/decide.py) — menu picks, game choices, risk checks.
+# Needs torch + transformers (already installed); runs on the CPU, checkpoint downloads on first use.
+laya==0.4.17

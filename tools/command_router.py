@@ -40,6 +40,22 @@ class CommandRouter:
     # "click Send", "click on the File menu", "double-click Recycle Bin" — screen control by what's visible
     _SCREEN_CLICK = re.compile(r"^(?:please\s+)?(double[- ]?click|click|tap)\s+(?:on\s+)?(?:the\s+)?[\"']?(.+?)[\"']?"
                                r"(?:\s+(?:button|link|tab|menu|icon|option))?\s*[.!]?$")
+    # Work an app by reading its screen (tom_core.computer_use): "open telegram and message ravi saying hi",
+    # "in spotify, play lo-fi", "on my screen, turn on dark mode", "message ravi on signal: on my way".
+    _SCREEN_APPS = ("telegram", "signal", "discord", "slack", "teams", "microsoft teams", "skype", "messenger",
+                    "zoom", "outlook", "spotify", "notepad", "settings", "file explorer", "explorer", "steam",
+                    "vs code", "vscode", "visual studio code", "chrome", "edge", "firefox", "brave", "word",
+                    "excel", "powerpoint", "paint", "calculator", "photos", "calendar", "mail", "clock", "store",
+                    "microsoft store", "obs", "vlc", "snapchat", "wechat", "line", "viber", "facebook", "x", "twitter")
+    _SCREEN_EXPLICIT = re.compile(r"^(?:please\s+)?(?:on (?:my|the) screen|by (?:looking at|reading) (?:my|the) screen|"
+                                  r"using (?:my|the) screen|look at (?:my|the) screen and)\s*[,:]?\s+(?P<task>.+)$", re.I)
+    _SCREEN_OPEN_AND = re.compile(r"^(?:please\s+)?(?:open|launch|start|go to|switch to)\s+(?P<app>[\w .+&'-]{2,30}?)"
+                                  r"\s*(?:,\s*(?:and\s+|then\s+)?|\s+and\s+(?:then\s+)?|\s+then\s+)(?P<task>.{3,})$", re.I)
+    _SCREEN_IN_APP = re.compile(r"^(?:please\s+)?(?:in|on|using|with)\s+(?P<app>[\w .+&'-]{2,30}?)\s*[,:]\s*(?P<task>.{3,})$", re.I)
+    _SCREEN_MESSAGE = re.compile(r"^(?:please\s+)?(?:send\s+(?:a\s+)?(?:message|text|dm)\s+to|message|text|dm|tell)\s+"
+                                 r"(?P<who>.+?)\s+(?:on|in|via|through|using)\s+(?P<app>[\w .+&'-]{2,30}?)"
+                                 r"\s*(?:[,:]\s*|\s+(?:saying|that|to say)\s+)(?P<text>.+)$", re.I)
+
     # "type Hello Ravi", "type: meeting at 4 pm" — into the focused app
     _SCREEN_TYPE = re.compile(r"^(?:please\s+)?type\s*:?\s+[\"']?(.+?)[\"']?\s*$", re.I | re.S)
 
@@ -187,7 +203,8 @@ class CommandRouter:
             return RouteDecision("communication", "open_social", "execute_social_message",
                                  metadata={"app": app, "open_only": True}, confidence=0.88)
 
-        if re.match(r"^(?:please\s+)?stop\s+(?:playing|the game|the autopilot|autopilot|gaming)\b", lower):
+        if re.match(r"^(?:please\s+)?(?:stop|cancel)\s+(?:playing|the game|the autopilot|autopilot|gaming|"
+                    r"what you(?:'re| are) doing|the screen task|controlling)\b", lower) or lower.strip(" .!") in ("stop", "stop it"):
             return RouteDecision("system", "stop_game", "execute_stop_game", confidence=0.95)
         # A whole Minecraft session ("open minecraft, create a creative server called X and build a house")
         try:
@@ -234,6 +251,9 @@ class CommandRouter:
             words = re.sub(r"^(?:the\s+)?text\s*:?\s+", "", m.group(1), flags=re.I)     # "type text hello" → hello
             return RouteDecision("system", "screen_type", "execute_screen_action", confidence=0.9,
                                  metadata={"action": "type", "target": words})
+        screen = self.screen_task_in_request(text)
+        if screen is not None:
+            return RouteDecision("system", "screen_task", "execute_screen_task", confidence=0.88, metadata=screen)
         from tom_core import diagnostics
         what = diagnostics.wants(lower)
         if what:
@@ -326,6 +346,33 @@ class CommandRouter:
             )
 
         return RouteDecision("chat", "general_chat", "generate_chat_response", confidence=0.5)
+
+    @classmethod
+    def screen_task_in_request(cls, text: str):
+        """{"app": ..., "goal": ...} when the request asks TOM to work an app on screen, else None.
+        Apps with their own dedicated, verified flow (WhatsApp, Gmail email, Instagram/LinkedIn DMs, games)
+        are routed before this and never reach it."""
+        t = " ".join((text or "").split())
+        m = cls._SCREEN_EXPLICIT.match(t)
+        if m:
+            return {"app": "", "goal": m.group("task").strip()}
+
+        def known(app: str) -> str:
+            a = app.strip().lower().strip(".")
+            a = re.sub(r"^(?:the|my)\s+", "", a)
+            a = re.sub(r"\s+(?:app|application|desktop app)$", "", a)
+            return a if a in cls._SCREEN_APPS else ""
+        m = cls._SCREEN_MESSAGE.match(t)
+        if m and known(m.group("app")):
+            app = known(m.group("app"))
+            return {"app": app, "goal": f"Send the message \"{m.group('text').strip()}\" to {m.group('who').strip()} "
+                                        f"in {app.title()}", "message": m.group("text").strip(),
+                    "to": m.group("who").strip()}
+        for rx in (cls._SCREEN_OPEN_AND, cls._SCREEN_IN_APP):
+            m = rx.match(t)
+            if m and known(m.group("app")):
+                return {"app": known(m.group("app")), "goal": m.group("task").strip()}
+        return None
 
     def _is_build_agent_request(self, lower: str) -> bool:
         return any(pattern in lower for pattern in ("build agent", "create agent", "make agent", "agent that", "build an agent"))

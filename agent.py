@@ -177,6 +177,11 @@ class TomAgent:
         _tool_guard.set_approval_manager(self.approval_manager)
         _typed_tools.set_agent(self)
         self.whatsapp_tools = WhatsAppTools(self.browser_tools)
+        try:
+            from tom_core import decide as _decide
+            _decide.warm_up()                         # Laya, the fast decision model (CPU, background)
+        except Exception:
+            pass
         self.chat_apps = ChatApps()
         self.chrome_profiles = ChromeProfileManager()
         self.screen_tools = ScreenTools()
@@ -1033,31 +1038,45 @@ class TomAgent:
         except Exception:
             return model
         self.last_routed_model = choice.model
-        if choice.model == name:
-            return model
-        cache = self.__dict__.setdefault("_routed_models", {})
-        key = (id(model), choice.model)
-        if key not in cache:
-            update: Dict[str, Any] = {"model": choice.model}
+        update: Dict[str, Any] = {}
+        if choice.model != name:
+            update["model"] = choice.model
             if choice.num_ctx:
                 update["num_ctx"] = choice.num_ctx
-            if re.search(r"qwen3|deepseek-r1", choice.model):
-                update["reasoning"] = False                 # visible answer, not hidden thinking, in the budget
+        # Local models: no answer-length cap (owner, 2026-10-29) — Ollama's own default (None) is unlimited.
+        limit = model_router.local_max_tokens()
+        current = getattr(model, "num_predict", None)
+        if (limit == model_router.UNLIMITED and current not in (None, -1)) or \
+                (limit != model_router.UNLIMITED and current != limit):
+            update["num_predict"] = limit
+        # Think where it pays (reasoning, code); answer straight away for chat, extraction and control.
+        if model_router.can_think(choice.model):
+            want = model_router.thinks(choice.category)
+            if getattr(model, "reasoning", None) is not want:
+                update["reasoning"] = want
+        if not update:
+            return model
+        cache = self.__dict__.setdefault("_routed_models", {})
+        key = (id(model), tuple(sorted((k, str(v)) for k, v in update.items())))
+        if key not in cache:
             cache[key] = model.model_copy(update=update)    # keeps format="json", temperature, keep_alive
-        safe_print(f"[MODEL] {choice.reason}")
+        if choice.model != name:
+            safe_print(f"[MODEL] {choice.reason}" + (" (thinking on)" if update.get("reasoning") else ""))
         return cache[key]
 
     async def _invoke_llm(self, chain, payload: Dict[str, Any], task_name: str, llm=None):
         model = self._route_model(llm or self.llm, task_name)
         safe_print(f"[LLM] Generating {task_name} response...")
+        # thinking with no token cap takes longer before the answer starts: give it more time
+        timeout = self.model_timeout_seconds * (3 if getattr(model, "reasoning", None) is True else 1)
         try:
             return await asyncio.wait_for(
                 (chain | model).ainvoke(payload),
-                timeout=self.model_timeout_seconds,
+                timeout=timeout,
             )
         except asyncio.TimeoutError:
             raise RuntimeError(
-                f"Model timeout while running '{task_name}' after {self.model_timeout_seconds}s."
+                f"Model timeout while running '{task_name}' after {timeout}s."
             )
         except Exception as exc:
             from tom_core.resources.llm_admission import is_oom
@@ -1442,6 +1461,8 @@ class TomAgent:
                     result = {"status": "success" if stopped else "error", "response_type": "game_autopilot",
                               "message": "Stopping, and letting go of every key." if stopped
                               else "I'm not playing anything right now."}
+                elif handler == "execute_screen_task":       # "open telegram and message ravi saying hi"
+                    result = await self.execute_screen_task(route.metadata)
                 elif handler == "execute_minecraft_session":  # "open minecraft, create a world …, build …"
                     result = await self.execute_minecraft_session({**route.metadata, "raw": command})
                 elif handler == "execute_game_task":         # "build a house in minecraft"
@@ -1738,6 +1759,14 @@ class TomAgent:
         """Slack / Discord / Telegram message: approve the exact target and text, send, report the service's answer."""
         app, target, text = request["app"], request["target"], request["message"]
         problem = self.chat_apps.missing_setup(app)
+        if problem and os.name == "nt" and os.environ.get("TOM_DISABLE_UI_AUTOMATION") != "1":
+            # No API key: send it the way a person would, in the desktop app, by reading the screen. The screen
+            # agent asks for approval on the exact text before it presses Send (owner report 2026-10-29: "it
+            # can't send messages in any other application").
+            res = await self.execute_screen_task({"app": app, "goal": f"Send the message \"{text}\" to {target} in {app.title()}"})
+            if res.get("status") in ("success", "needs_input", "cancelled"):
+                return res
+            problem += f" (I also tried it on screen in the {app.title()} app: {res.get('message', '')})"
         if problem:
             opened = await self.os_tools.open_application(app)
             opened_note = (f"I opened {app.title()}, but " if opened.get("status") == "success"
@@ -2755,23 +2784,40 @@ class TomAgent:
         return result
 
     def stop_game(self) -> bool:
-        stop = getattr(self, "_game_stop", None)
-        if stop is None or stop.is_set():
-            return False
-        stop.set()
-        return True
+        """"stop playing" / "stop": ends the game autopilot and any screen task in progress."""
+        stopped = False
+        for name in ("_game_stop", "_screen_stop"):
+            stop = getattr(self, name, None)
+            if stop is not None and not stop.is_set():
+                stop.set()
+                stopped = True
+        return stopped
+
+    async def execute_screen_task(self, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        """Work any app by reading its screen (tom_core.computer_use): UI Automation + OCR read everything
+        on screen, Laya picks the next control when it is sure, the vision model otherwise; sending, paying,
+        deleting … is approved by the owner on the exact text first. Says "stop" to end it."""
+        import threading
+        from tom_core.computer_use.agent import run_task
+        goal, app = str(metadata.get("goal", "")).strip(), str(metadata.get("app", "")).strip()
+        if not goal:
+            return {"status": "needs_input", "response_type": "screen_task", "message": "What should I do on the screen?"}
+        stop = threading.Event()
+        self._screen_stop = stop
+        safe_print(f"[SCREEN] {goal}" + (f" (in {app})" if app else ""))
+        result = await asyncio.to_thread(run_task, goal, app, stop=stop)
+        self.safety.log_action("SCREEN_TASK", target=app or "screen", status=str(result.get("status", "")).upper(),
+                               message=f"{goal[:80]} -> {result.get('message', '')[:120]}")
+        return result
 
     def _autopilot_model(self) -> str:
-        """A vision-capable local model for the autopilot (qwen3.5 has vision; fall back to 4b)."""
+        """The vision model for playing games (model_router "game": the fastest installed vision model that fits
+        the GPU now — a game's own graphics already use part of it; TOM_MODEL_GAME pins one)."""
         try:
-            import subprocess
-            out = subprocess.run(["ollama", "list"], capture_output=True, text=True, timeout=8).stdout
-            for name in ("qwen3.5:9b", "qwen3.5:4b"):
-                if name in out:
-                    return name
+            from tom_core.resources import model_router
+            return model_router.vision_for("game") or "qwen3.5:4b"
         except Exception:
-            pass
-        return "qwen3.5:4b"
+            return "qwen3.5:4b"
 
     async def execute_screen_action(self, action: str, target: str) -> Dict[str, Any]:
         """Act on whatever app is in front, the way a person would: read the screen (Tesseract), click the

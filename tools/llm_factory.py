@@ -358,6 +358,14 @@ def resolve_model(slot: str = "primary") -> str:
     return resolved
 
 
+def _local_max_tokens() -> int:
+    try:
+        from tom_core.resources.model_router import local_max_tokens
+        return local_max_tokens()
+    except Exception:
+        return -1
+
+
 def make_chat_model(model: str, max_tokens: int = 4096, temperature: float = 0.1,
                     profile: str = "chat") -> Any:
     """Build a chat model for the active provider.
@@ -396,7 +404,9 @@ def make_chat_model(model: str, max_tokens: int = 4096, temperature: float = 0.1
         "model": model,
         "base_url": base_url,
         "temperature": temperature,
-        "num_predict": max_tokens,
+        # local: no answer-length cap unless TOM_LOCAL_MAX_TOKENS sets one (owner, 2026-10-29); the
+        # caller's max_tokens only applies to the paid cloud provider
+        "num_predict": _local_max_tokens(),
     }
     # Qwen 3.x models emit their reasoning separately. With TOM's compact
     # chat budget, the reasoning can consume every generated token and leave

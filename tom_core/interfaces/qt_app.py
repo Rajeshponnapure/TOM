@@ -21,7 +21,7 @@ from typing import Any, Callable, Dict, List, Optional
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QFont, QKeySequence, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+    QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
     QFileDialog, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSplitter,
     QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget,
 )
@@ -30,6 +30,13 @@ from tom_core.voice import push_to_talk
 
 APP_NAME = os.environ.get("TOM_PRODUCT_NAME", "TOM")      # branding stays configurable (§S8)
 TALK_LABEL = "🎙  Push to talk"
+
+def _named(widget, name: str):
+    """Set the Qt object name the stylesheet targets (QFrame#panel, QPushButton#primary ...) and return the
+    widget. The `objectName=` constructor keyword works at runtime but isn't in PySide6's type stubs."""
+    widget.setObjectName(name)
+    return widget
+
 
 STATE_COLORS = {
     "CREATED": "#8b95a7", "RUNNING": "#4f9dff", "AWAITING_APPROVAL": "#f5a524", "BLOCKED": "#f5a524",
@@ -195,8 +202,8 @@ class ApprovalDialog(QDialog):
         body.setMinimumHeight(160)
         lay.addWidget(body)
         buttons = QDialogButtonBox()
-        self.approve = buttons.addButton("Approve", QDialogButtonBox.AcceptRole)
-        self.reject_btn = buttons.addButton("Reject", QDialogButtonBox.RejectRole)
+        self.approve = buttons.addButton("Approve", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.reject_btn = buttons.addButton("Reject", QDialogButtonBox.ButtonRole.RejectRole)
         self.approve.setObjectName("primary")
         self.reject_btn.setDefault(True)                     # Enter rejects: approving is a deliberate act
         buttons.accepted.connect(self.accept)
@@ -236,10 +243,10 @@ class TomWindow(QMainWindow):
 
     # layout ----------------------------------------------------------------
     def _panel(self, title: str) -> tuple:
-        frame = QFrame(objectName="panel")
+        frame = _named(QFrame(), "panel")
         lay = QVBoxLayout(frame)
         lay.setContentsMargins(12, 10, 12, 12)
-        lbl = QLabel(title.upper(), objectName="h")
+        lbl = _named(QLabel(title.upper()), "h")
         lay.addWidget(lbl)
         return frame, lay
 
@@ -249,14 +256,14 @@ class TomWindow(QMainWindow):
         outer.setContentsMargins(14, 12, 14, 14)
 
         top = QHBoxLayout()
-        title = QLabel(APP_NAME, objectName="title")
+        title = _named(QLabel(APP_NAME), "title")
         self.status_lbl = QLabel("Starting… loading models and memory")
         self.status_lbl.setStyleSheet("color:#9fb0c8")
         self.pause_btn = QPushButton("⏸  Pause")
         self.pause_btn.setCheckable(True)
         self.pause_btn.setToolTip("Pause: running tasks wait before their next action; nothing is cancelled. "
                                   "Click again to resume.")
-        self.stop_all_btn = QPushButton("■  EMERGENCY STOP", objectName="danger")
+        self.stop_all_btn = _named(QPushButton("■  EMERGENCY STOP"), "danger")
         self.stop_all_btn.setToolTip("Cancel every running task (all TOM windows) and stop speaking.  Ctrl+.")
         top.addWidget(title)
         top.addSpacing(16)
@@ -265,16 +272,16 @@ class TomWindow(QMainWindow):
         top.addWidget(self.stop_all_btn)
         outer.addLayout(top)
 
-        split = QSplitter(Qt.Horizontal)
+        split = QSplitter(Qt.Orientation.Horizontal)
 
         # left: tasks
         left, ll = self._panel("Tasks — all interfaces")
         self.task_table = QTableWidget(0, 4)
         self.task_table.setHorizontalHeaderLabels(["State", "Request", "From", "Time"])
-        self.task_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.task_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.task_table.verticalHeader().setVisible(False)
-        self.task_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.task_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.task_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.task_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         ll.addWidget(self.task_table, 3)
         self.task_detail = QTextBrowser()
         self.task_detail.setPlaceholderText("Select a task to see its timeline.")
@@ -307,9 +314,9 @@ class TomWindow(QMainWindow):
         self.input = QLineEdit()
         self.input.setPlaceholderText("Ask TOM to do something…  (Enter to send)")
         self.input.setEnabled(False)
-        self.send_btn = QPushButton("Send", objectName="primary")
+        self.send_btn = _named(QPushButton("Send"), "primary")
         self.send_btn.setEnabled(False)
-        self.talk_btn = QPushButton(TALK_LABEL, objectName="talk")
+        self.talk_btn = _named(QPushButton(TALK_LABEL), "talk")
         self.talk_btn.setCheckable(True)
         self.talk_btn.setEnabled(False)
         self.talk_btn.setToolTip("Click and speak one request; it ends when you stop talking, or click "
@@ -351,7 +358,7 @@ class TomWindow(QMainWindow):
         priv, pl = self._panel("Where your data goes")
         self.privacy_lbl = QLabel("—")
         self.privacy_lbl.setWordWrap(True)
-        self.privacy_lbl.setTextFormat(Qt.RichText)
+        self.privacy_lbl.setTextFormat(Qt.TextFormat.RichText)
         pl.addWidget(self.privacy_lbl)
         rl.addWidget(priv)
         memp, mpl = self._panel("Memory")
@@ -421,7 +428,7 @@ class TomWindow(QMainWindow):
     def _append(self, who: str, text: str, color: str = "#e6e9ef") -> None:
         body = html.escape(text).replace("\n", "<br>")
         self.chat.append(f"<p style='margin:6px 0'><b style='color:{color}'>{html.escape(who)}</b><br>{body}</p>")
-        self.chat.moveCursor(QTextCursor.End)
+        self.chat.moveCursor(QTextCursor.MoveOperation.End)
 
     @Slot()
     def send(self, text: Optional[str] = None, interface: str = "desktop-qt") -> None:
@@ -481,7 +488,7 @@ class TomWindow(QMainWindow):
                 item = QListWidgetItem(label)
                 item.setToolTip(f"Category: {cap['category']}\nExecutor: {cap['executor']}")
                 if trigger.startswith("("):
-                    item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
                 entries.addItem(item)
             intro.setText(f"{report['verified']}/{report['total']} capability mappings verified. "
                            "Double-click an example to place it in chat; review or edit it before sending.")
@@ -490,7 +497,7 @@ class TomWindow(QMainWindow):
         except Exception as exc:
             entries.addItem(f"Capability registry unavailable: {type(exc).__name__}: {exc}")
         layout.addWidget(entries, 1)
-        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(dialog.reject)
         buttons.accepted.connect(dialog.accept)
         layout.addWidget(buttons)
@@ -547,7 +554,7 @@ class TomWindow(QMainWindow):
             for i, rec in enumerate(records):
                 state = QTableWidgetItem(rec.state.value)
                 state.setForeground(QColor(STATE_COLORS.get(rec.state.value, "#e6e9ef")))
-                state.setData(Qt.UserRole, rec.id)
+                state.setData(Qt.ItemDataRole.UserRole, rec.id)
                 when = rec.created_at[11:19] if len(rec.created_at) >= 19 else rec.created_at
                 for col, item in enumerate((state, QTableWidgetItem(rec.text[:200]),
                                             QTableWidgetItem(rec.interface), QTableWidgetItem(when))):
@@ -560,7 +567,8 @@ class TomWindow(QMainWindow):
 
     def _on_select(self) -> None:
         rows = self.task_table.selectionModel().selectedRows()
-        self._selected_task = self.task_table.item(rows[0].row(), 0).data(Qt.UserRole) if rows else None
+        cell = self.task_table.item(rows[0].row(), 0) if rows else None
+        self._selected_task = cell.data(Qt.ItemDataRole.UserRole) if cell is not None else None
         self._show_detail()
 
     def _show_detail(self) -> None:
@@ -598,7 +606,7 @@ class TomWindow(QMainWindow):
         for h in mem.list_memories(limit=50):
             conf = f"{h.confidence:.2f}" if h.confidence is not None else "—"
             item = QListWidgetItem(f"#{h.id}  {h.text[:90]}  ({conf}, {h.source or 'tom'})")
-            item.setData(Qt.UserRole, h.id)
+            item.setData(Qt.ItemDataRole.UserRole, h.id)
             item.setToolTip(h.text)
             self.memory_list.addItem(item)
 
@@ -608,7 +616,7 @@ class TomWindow(QMainWindow):
         if agent is None or item is None:
             self.status_lbl.setText("Select a memory first.")
             return
-        mid = item.data(Qt.UserRole)
+        mid = item.data(Qt.ItemDataRole.UserRole)
         if kind == "correct":
             words, ok = QInputDialog.getText(self, "Correct memory", f"New wording for memory #{mid}:",
                                              text=item.toolTip())
@@ -660,7 +668,7 @@ class TomWindow(QMainWindow):
     @Slot(object, object)
     def _on_approval(self, request: Any, reply: Callable[[bool], None]) -> None:
         dlg = ApprovalDialog(request, self)
-        reply(dlg.exec() == QDialog.Accepted)
+        reply(dlg.exec() == QDialog.DialogCode.Accepted)
 
     # resources / model / privacy ---------------------------------------------
     @Slot(dict)
@@ -808,7 +816,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         _cg_install("desktop-qt")
     except Exception:
         pass
-    app = QApplication.instance() or QApplication(sys.argv if argv is None else argv)
+    existing = QApplication.instance()
+    app = existing if isinstance(existing, QApplication) else QApplication(sys.argv if argv is None else argv)
     app.setApplicationName(APP_NAME)
     app.setStyleSheet(STYLE)
     app.setFont(QFont("Segoe UI", 10))
