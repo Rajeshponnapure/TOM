@@ -263,6 +263,13 @@ class MinecraftAgent:
         from tom_core import decide
         recent = {t.detail.split(" (")[0] for t in self.trace[-2:] if t.action == "click"}
         buttons = [it for it in items if it.kind == "button" and len(it.text) > 1 and it.text not in recent]
+        # evidence first: the requested world on screen is opened by rule (real Laya chose "Create New" with
+        # "test server 1" listed, 2026-10-29), and a world that must exist is never created
+        world = next((b for b in buttons if self.same_world(b.text, goal.world)), None)
+        if world is not None:
+            return world
+        if goal.must_exist:
+            buttons = [b for b in buttons if ui.score(b.text, "Create New") < 0.8 and "create" not in b.text.lower()]
         if not buttons:
             return None
         aim = (f"get into the {goal.mode} world named '{goal.world}'" + (" (it must already exist)" if goal.must_exist

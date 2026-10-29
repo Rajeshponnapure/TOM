@@ -450,3 +450,26 @@ def test_ocr_text_inside_a_big_container_is_kept():
                        [el("button", f"b{i}", (10, 100 + 40 * i, 50, 30)) for i in range(4)],
                        grab=lambda box: None, ocr=lambda img, origin: [line])
     assert "Write a message..." in [e.name for e in obs.elements]
+
+
+# ── real-Laya game check 2026-10-29: evidence first ──────────────────────────
+def test_goal_words_pick_the_menu_option_before_laya(laya):
+    from tom_core.games import play_loop
+    laya(FakeRouter(choice="continue", conf=0.9))                    # Laya would say "continue"
+    s = play_loop.PlaySession.__new__(play_loop.PlaySession)
+    s.game, s.goal, s._picks = "RPG", play_loop.parse_goal("start a fresh game"), {}
+    assert s._click_words(play_loop.MENU_WORDS, "CONTINUE  NEW GAME  OPTIONS") == "new game"
+
+
+def test_minecraft_never_creates_a_world_that_must_exist(laya):
+    from tools.minecraft_agent import Goal, MinecraftAgent
+    from tom_core.games import ui_reader as ui
+    laya(FakeRouter(choice="Create New", conf=0.9))
+    agent = MinecraftAgent.__new__(MinecraftAgent)
+    agent.trace = []
+    buttons = [ui.Item(t, 90, (100, 100 + 60 * i, 300, 50), "button") for i, t in enumerate(("Create New", "test server 1"))]
+    assert agent.laya_pick(buttons, Goal(world="test server 1", mode="creative", cheats=True, must_exist=True), "x").text \
+        == "test server 1"
+    only_create = buttons[:1] + [ui.Item("Import", 90, (100, 300, 300, 50), "button")]
+    pick = agent.laya_pick(only_create, Goal(world="castle", mode="creative", cheats=True, must_exist=True), "x")
+    assert pick is None or pick.text != "Create New"

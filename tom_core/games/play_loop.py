@@ -27,6 +27,26 @@ from tom_core.games.perceive import WIN, Observation
 
 # Kinds where the game wants a key held down to keep moving. Everything else gets burst movement.
 CONTINUOUS_MOVE = ("action", "survival", "driving", "command")
+# Words in a goal that name a menu option outright (real Laya picked "continue" for "start a fresh game",
+# 2026-10-29 — so an option the owner's words name is chosen by rule, before Laya is asked).
+OPTION_SYNONYMS = {
+    "new game": ("new game", "fresh", "from scratch", "start over", "new save", "restart the game"),
+    "continue": ("continue", "my save", "where i left", "last save", "keep playing", "carry on"),
+    "resume": ("resume", "unpause", "back to the game"),
+    "single player": ("single player", "solo", "offline"),
+    "play again": ("play again", "another round", "again"),
+    "retry": ("retry", "try again"),
+    "respawn": ("respawn",),
+}
+
+
+def goal_names_option(goal: str, present) -> str:
+    """The one visible option the goal names (by its synonyms), or ""."""
+    g = (goal or "").lower()
+    hits = [opt for opt in present if any(w in g for w in OPTION_SYNONYMS.get(opt, (opt,)))]
+    return hits[0] if len(hits) == 1 else ""
+
+
 MENU_WORDS = ("resume", "continue", "play", "start", "press any key", "single player", "new game", "ok")
 DEATH_WORDS = ("respawn", "retry", "try again", "restart", "continue", "ok", "revive", "play again")
 STUCK_SECONDS = 2.5
@@ -367,6 +387,10 @@ class PlaySession:
         key = (seen[:400], tuple(present), why)
         if key in self._picks:
             return self._picks[key]
+        named = goal_names_option(self.goal.text, present)
+        if named:                                          # evidence first: the goal says which one
+            self._picks[key] = named
+            return named
         from tom_core import decide
         d = decide.choose(f"Game: {self.game}. Goal: {self.goal.text}. The screen shows: {text[:600]}",
                           why or "Which of these on-screen options should be clicked to get on with the goal?",
