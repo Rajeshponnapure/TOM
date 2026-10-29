@@ -24,12 +24,11 @@ strategy players used for games TOM made itself.
 """
 from __future__ import annotations
 
-import base64
 import json
 import os
 import threading
 import time
-import urllib.request
+import urllib.request  # noqa: F401  (tests patch urllib.request.urlopen through this module)
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -381,20 +380,20 @@ class Perception:
 
 # ── vision decision via a local Ollama model ───────────────────────────────
 def _ollama_vision(image_bytes: bytes, game: str, model: str, goal: str = "") -> str:
-    base = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+    # tom_core.vision turns thinking off: qwen3.5 otherwise spent all 8 tokens thinking, the visible
+    # answer was empty and every decision came back "NONE" (measured 2026-10-29).
+    from tom_core import vision
     aim = f"Your task: {goal}. Choose the single best next action toward that task." if goal else \
         "Choose the single best next action to make progress or survive."
     prompt = (f"You are playing the video game '{game}'. Look at this frame. {aim} "
               f"Reply with ONLY one token from this list: "
               f"{', '.join(ACTIONS)}. No explanation.")
-    body = json.dumps({"model": model, "prompt": prompt, "stream": False,
-                       "images": [base64.b64encode(image_bytes).decode()],
-                       "options": {"temperature": 0.2, "num_predict": 8}}).encode()
-    req = urllib.request.Request(f"{base}/api/generate", data=body,
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        out = json.loads(resp.read()).get("response", "")
-    token = (out or "").strip().upper().split()[0] if out.strip() else "NONE"
+    try:
+        out = vision.ask(prompt, [image_bytes], model=vision.vision_model(model), max_tokens=8,
+                         temperature=0.2, timeout=30)
+    except RuntimeError:
+        return "NONE"
+    token = out.strip().upper().split()[0] if out.strip() else "NONE"
     token = "".join(c for c in token if c.isalnum() or c == "_")
     return token if token in (a.upper() for a in ACTIONS) else "NONE"
 

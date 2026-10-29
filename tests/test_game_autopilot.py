@@ -73,6 +73,28 @@ def test_vision_token_parsing(monkeypatch):
     assert game_autopilot._ollama_vision(b"img", "Game", "qwen3.5:4b") == "NONE"
 
 
+def test_vision_call_turns_thinking_off(monkeypatch):
+    # qwen3.5 thinks by default; with an 8-token budget the visible answer came back empty, so every
+    # decision was "NONE" and the autopilot never acted on what it saw (measured live 2026-10-29)
+    import json
+    sent = []
+
+    class Resp:
+        def __init__(self, body): self._b = body
+        def read(self): return json.dumps(self._b).encode()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake(req, *a, **k):
+        if req.full_url.endswith("/api/tags") if hasattr(req, "full_url") else str(req).endswith("/api/tags"):
+            return Resp({"models": [{"name": "qwen3.5:4b", "capabilities": ["vision"]}]})
+        sent.append(json.loads(req.data))
+        return Resp({"response": "LEFT"})
+    monkeypatch.setattr(game_autopilot.urllib.request, "urlopen", fake)
+    assert game_autopilot._ollama_vision(b"img", "Game", "qwen3.5:4b") == "LEFT"
+    assert sent and sent[-1]["think"] is False and sent[-1]["model"] == "qwen3.5:4b"
+
+
 # ── the warned gate ────────────────────────────────────────────────────────
 def test_start_is_blocked_without_approval(monkeypatch):
     monkeypatch.setenv("TOM_DISABLE_UI_AUTOMATION", "0")

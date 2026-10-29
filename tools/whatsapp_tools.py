@@ -13,7 +13,8 @@ Safety rules that both share:
     click stays inside that window (the old code clicked a fixed screen position).
   * Web automation refuses an ambiguous name, checks the opened chat's header, and
     reads the outgoing bubble back before it says "sent".
-  * Desktop cannot read the screen, so its result is "unconfirmed", never "success".
+  * Desktop reads the chat back through UI Automation: "success" only when the sent text is seen in
+    the chat, otherwise "unconfirmed" - never a claimed success.
   * Once keys have been sent the other transport is never tried (no double sends).
 """
 import asyncio
@@ -128,6 +129,15 @@ class WhatsAppAmbiguous(WhatsAppError):
         super().__init__(f"'{query}' matches several chats ({', '.join(self.options[:5])}).")
 
 
+def holds_text(typed: str, message: str) -> bool:
+    """Does the message box hold `message`? Letters and digits only: WhatsApp draws emoji as pictures,
+    so they never appear in the box's text."""
+    def core(text: str) -> str:
+        return re.sub(r"[\W_]+", "", text or "", flags=re.UNICODE).lower()
+    want, got = core(message)[:60], core(typed)
+    return bool(got) and (want in got if want else True)
+
+
 def needs_choice(query: str, options: List[str], message: str) -> Dict[str, Any]:
     """Result asking the user which chat they meant (owner report 2026-10-21)."""
     listed = "\n".join(f"  {i}. {name}" for i, name in enumerate(options[:9], 1))
@@ -213,18 +223,31 @@ class WhatsAppTools:
             raise WhatsAppError("This text has non-ASCII characters and 'pyperclip' is not installed "
                                 "(pip install pyperclip), so I can't type it safely.")
 
-    async def _pick_with_uia(self, contact_name: str, confirm: bool) -> Optional[str]:
+    @staticmethod
+    async def _uia_try(uia, method: str, *args, default=None, **kwargs):
+        """Call an optional UI Automation check; any failure (or a fake without it) gives `default`."""
+        fn = getattr(uia, method, None) if uia is not None else None
+        if fn is None:
+            return default
+        try:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        except Exception as exc:                       # UIAError, COMError while WhatsApp re-renders ...
+            logger.info("WhatsApp UI Automation %s unavailable: %s", method, exc)
+            return default
+
+    async def _pick_with_uia(self, contact_name: str, confirm: bool, uia=None) -> Optional[str]:
         """The exact chat name to open, chosen through UI Automation.
 
         Returns the name, or None when UI Automation is unusable and the caller may fall back to
         the old "first search match" path (only allowed when the user did not ask to confirm).
         Raises WhatsAppAmbiguous when several people match, WhatsAppError when nobody does.
         """
-        from tools.whatsapp_uia import UIAError, choose
+        from tools.whatsapp_uia import choose
         try:
-            uia = self._uia()
+            uia = uia if uia is not None else self._uia()
+            await self._uia_try(uia, "wait_ready")       # right after launch the page isn't built yet
             found = await asyncio.to_thread(uia.candidates, contact_name)
-        except UIAError as exc:
+        except Exception as exc:          # UIAError, or a COMError while the page re-rendered (2026-10-29)
             if confirm:
                 raise WhatsAppError(f"I couldn't read WhatsApp's search results ({exc}), so I can't check "
                                     f"whether several people are called '{contact_name}'. Nothing was sent. "
@@ -236,17 +259,22 @@ class WhatsAppTools:
         pick = choose(found, contact_name)
         if pick is None:
             raise WhatsAppAmbiguous(contact_name, [c.label for c in found])
-        await asyncio.to_thread(uia.open_chat, pick.label, contact_name)
+        try:
+            await asyncio.to_thread(uia.open_chat, pick.label, contact_name)
+        except Exception as exc:
+            raise WhatsAppError(f"I found '{pick.label}' but couldn't open that chat ({exc}). "
+                                f"Nothing was typed.") from None
         return pick.label
 
     async def send_message_native(self, contact_name: str, message: str,
                                   confirm: bool = False) -> Dict[str, Any]:
-        """Send through WhatsApp Desktop. The status is 'unconfirmed', never 'success': the
-        desktop app cannot be read back. `sent` says whether any keys were actually sent.
+        """Send through WhatsApp Desktop. `sent` says whether any keys were actually sent.
 
-        A name is resolved through UI Automation first: one match → that chat is opened exactly;
-        several → needs_input with the names (nothing typed). `confirm` (the user asked to be asked)
-        forbids the old fallback of pressing Enter on the first search match."""
+        A name is resolved through UI Automation first: one match -> that chat is opened (a real click)
+        and its message box must name that chat before anything is typed; several -> needs_input with
+        the names (nothing typed). `confirm` (the user asked to be asked) forbids the old fallback of
+        pressing Enter on the first search match. After Enter the message is looked for in the chat:
+        seen -> "success" (verified); not readable -> "unconfirmed", never a claimed success."""
         if not _PYAUTOGUI_OK:
             return {"status": "error", "sent": False,
                     "message": "pyautogui is not available (pip install pyautogui; it needs a desktop session)."}
@@ -257,6 +285,12 @@ class WhatsAppTools:
         number = resolve_number(contact_name)
         sent = False
         opened = None
+        verified = False
+        before = None
+        try:
+            uia = self._uia()
+        except Exception:
+            uia = None
         try:
             # A number opens the exact chat with the text pre-filled: no search, no wrong contact.
             uri = f"whatsapp://send?phone={number}&text={urllib.parse.quote(message)}" if number else "whatsapp:"
@@ -266,7 +300,7 @@ class WhatsAppTools:
             await asyncio.sleep(0.8)
 
             if not number:
-                opened = await self._pick_with_uia(contact_name, confirm)
+                opened = await self._pick_with_uia(contact_name, confirm, uia)
                 if opened:
                     # UI Automation does not move focus; bring WhatsApp back to the front to type.
                     await asyncio.to_thread(self._launch_desktop, "whatsapp:")
@@ -275,6 +309,12 @@ class WhatsAppTools:
                     await asyncio.sleep(0.5)
 
             if number:
+                await self._uia_try(uia, "wait_ready")
+                typed = await self._uia_try(uia, "composer_text")
+                if typed is not None and not holds_text(typed, message):
+                    raise WhatsAppError("WhatsApp opened the chat, but the message box doesn't hold the message "
+                                        "I asked it to pre-fill, so I did not press Send.")
+                before = await self._uia_try(uia, "count_visible", message)
                 self._require_foreground("send the pre-filled message")
                 sent = True                      # from here on keys may reach the chat
                 pyautogui.press("enter")
@@ -292,7 +332,11 @@ class WhatsAppTools:
                     await asyncio.sleep(1.5)
                 self._require_foreground("focus the message box")
                 rect = self._foreground_rect()
-                if rect:                           # inside the WhatsApp window, near its bottom edge
+                spot = await self._uia_try(uia, "composer_center") if opened else None
+                if spot and rect and rect[0] <= spot[0] <= rect[2] and rect[1] <= spot[1] <= rect[3]:
+                    pyautogui.click(x=spot[0], y=spot[1])   # the message box itself, found on screen
+                    await asyncio.sleep(0.4)
+                elif rect:                         # inside the WhatsApp window, near its bottom edge
                     left, top, right, bottom = rect
                     pyautogui.click(x=(left + right) // 2, y=max(top + 1, bottom - 60))
                     await asyncio.sleep(0.4)
@@ -300,9 +344,16 @@ class WhatsAppTools:
                 sent = True                        # set BEFORE typing: no Web retry once keys may land
                 self._type_text(message)
                 await asyncio.sleep(0.5)
+                typed = await self._uia_try(uia, "composer_text") if opened else None
+                if typed is not None and not holds_text(typed, message):
+                    raise WhatsAppError("I typed the message but it isn't in the message box, so I did NOT "
+                                        "press Send. Please check WhatsApp.")
+                before = await self._uia_try(uia, "count_visible", message) if opened else None
                 self._require_foreground("press send")
                 pyautogui.press("enter")
             await asyncio.sleep(1)
+            if before is not None:
+                verified = bool(await self._uia_try(uia, "message_appeared", message, before, default=False))
         except WhatsAppAmbiguous as exc:
             return needs_choice(exc.query, exc.options, message)
         except WhatsAppError as exc:
@@ -315,10 +366,13 @@ class WhatsAppTools:
         how = ("to the exact number on file" if number
                else f"to the chat '{opened}', the only match for that name" if opened
                else "to the first search match for that name (add the person to WHATSAPP_CONTACTS to target an exact number)")
-        return {"status": "unconfirmed", "sent": True, "via": "desktop",
-                "message": (f"I sent \"{message[:80]}{'...' if len(message) > 80 else ''}\" to {contact_name} in "
-                            f"WhatsApp Desktop {how}. The desktop app can't be read back, so I can't confirm "
-                            f"delivery - please glance at the chat.")}
+        preview = f"\"{message[:80]}{'...' if len(message) > 80 else ''}\""
+        if verified:
+            return {"status": "success", "sent": True, "verified": True, "via": "desktop",
+                    "message": f"Sent {preview} to {contact_name} in WhatsApp Desktop {how} - I can see it in the chat."}
+        return {"status": "unconfirmed", "sent": True, "verified": False, "via": "desktop",
+                "message": (f"I sent {preview} to {contact_name} in WhatsApp Desktop {how}. I couldn't read it "
+                            f"back from the chat, so I can't confirm delivery - please glance at the chat.")}
 
     # ══════════════════════════════════════════════════════════════════════════
     # Web

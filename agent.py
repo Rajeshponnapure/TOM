@@ -4044,16 +4044,22 @@ class TomAgent:
             b64_image = base64.b64encode(image_bytes).decode("utf-8")
             question = user_question or "Describe this image in detail. What do you see?"
 
-            # Direct Ollama API call — guaranteed vision support
+            # Direct Ollama API call to a model that can actually see (the chat model, e.g. qwen3:8b,
+            # has no vision), with thinking off — qwen3.5 otherwise returned an empty answer.
             import urllib.request
+            from tom_core import vision
             base_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
-            payload = json.dumps({
-                "model": self.model_name,
+            vision_name = vision.vision_model() or self.model_name
+            body: Dict[str, Any] = {
+                "model": vision_name,
                 "prompt": question,
                 "images": [b64_image],
                 "stream": False,
                 "options": {"num_predict": 2048},
-            }).encode()
+            }
+            if vision._thinks(vision_name):
+                body["think"] = False
+            payload = json.dumps(body).encode()
             req = urllib.request.Request(
                 f"{base_url}/api/generate",
                 data=payload,
