@@ -25,17 +25,21 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
-from tom_core.computer_use import observe, skills, uia
+from tom_core.computer_use import fields, observe, skills, uia
 from tom_core.computer_use.observe import Observation
 from tom_core.computer_use.uia import Element
 
+# One step's JSON needs ~100 tokens. Uncapped, the small model once looped until a 3-minute timeout (live run
+# 2026-10-29), so a step gets a ceiling 10x what it needs; answers elsewhere stay uncapped.
+STEP_TOKENS = 1024
+MARK_WIDTH = 896          # the screenshot width the vision model sees (measured: 896 px 7.1 s vs 1280 px 9.9 s)
 ACTIONS = ("click", "double_click", "right_click", "type", "key", "scroll_down", "scroll_up",
            "click_xy", "open_app", "wait", "done", "fail", "ask_user")
 
 SCHEMA = {
     "type": "object",
     "properties": {
-        "thinking": {"type": "string"},
+        "thinking": {"type": "string", "maxLength": 300},
         "action": {"type": "string", "enum": list(ACTIONS)},
         "element": {"type": "integer"},
         "text": {"type": "string"},
@@ -60,9 +64,12 @@ SYSTEM = (
     "- done: the goal is achieved AND visible on screen; \"text\" = one line saying what you see.\n"
     "- ask_user: you need information only the owner has; \"text\" = the question.\n"
     "- fail: the goal is impossible here; \"text\" = why.\n"
-    "Rules: take text (names, numbers, message words) ONLY from the goal — never invent them. To send a chat "
-    "message: open the right chat, type the message into the message box, then key enter. Never type into "
-    "password fields. If an action did not change the screen, do something different. Keep \"thinking\" short."
+    "Rules: take text (names, numbers, message words) ONLY from the goal — never invent them. If what you need "
+    "(a chat, contact, file, setting) is not visible, click the app's search box and type its name. To send a chat "
+    "message: open the right chat (its name must be at the top), type the message into the message box, then key "
+    "enter — never type into a different chat that happens to be open. Never type into "
+    "password fields and never try to sign in: on a login, passkey, password, QR-code or verification screen "
+    "answer ask_user. If an action did not change the screen, do something different. Keep \"thinking\" short."
 )
 
 _RISKY_WORDS = re.compile(
@@ -73,6 +80,11 @@ _MESSAGE_FIELD = re.compile(r"\b(message|compose|reply|comment|chat|post|tweet|w
 _SEARCH_FIELD = re.compile(r"\b(search|find|filter|address|url|go to|look up|location)\b", re.I)
 _MESSAGING_APPS = re.compile(r"whatsapp|telegram|signal|slack|discord|teams|messenger|instagram|gmail|outlook|"
                              r"linkedin|skype|zoom|wechat|line\b", re.I)
+# Sign-in, passkeys, passwords and Windows security prompts are the owner's to answer. Live run 2026-10-29:
+# Telegram Web wasn't signed in and the agent clicked "log in with passkey" into a Windows Security dialog.
+_SIGN_IN = re.compile(r"\b(log ?in|sign ?in|passkey|security key|password|passcode|two[- ]factor|2fa|"
+                      r"verification code|one[- ]time code|otp|scan (?:the )?qr|qr code|captcha|windows hello)\b", re.I)
+_SECURITY_WINDOWS = ("windows security", "user account control", "credential", "windows hello")
 _RISKY_KEYS = {"ctrl+enter", "alt+f4", "ctrl+w", "delete", "shift+delete", "ctrl+shift+enter", "alt+s"}
 
 
@@ -86,6 +98,7 @@ class Step:
     thinking: str = ""
     result: str = ""
     changed: Optional[bool] = None
+    role: str = ""            # for "type": the field's role (fields.SEARCH / MESSAGE / TEXT)
 
     def short(self) -> str:
         what = {"type": f"type \"{self.text[:60]}\" into \"{self.target[:50]}\"",
@@ -106,24 +119,73 @@ class RunResult:
     def as_dict(self) -> Dict[str, Any]:
         return {"status": self.status, "message": self.message, "app": self.app, "trace_dir": self.trace_dir,
                 "verified": self.verified, "response_type": "screen_task",
-                "steps": [s.short() + (f" → {s.result}" if s.result else "") for s in self.steps]}
+                "steps": [s.short() + (" [Laya]" if s.thinking.startswith("Laya") else "")
+                          + (f" → {s.result}" if s.result else "") for s in self.steps]}
+
+
+def sign_in_wall(goal: str, obs: Observation, el: Optional[Element]) -> str:
+    """Why TOM must stop and hand over to the owner (a sign-in or security screen), or "".
+    Not when the owner's goal is itself about signing in — then the approval gate still applies."""
+    if _SIGN_IN.search(goal or ""):
+        return ""
+    title = (obs.title or "").lower()
+    if any(w in title for w in _SECURITY_WINDOWS):
+        return f"A Windows security prompt (\"{obs.title}\") is open — that's yours to answer, so I stopped."
+    if el is not None and _SIGN_IN.search(el.name or ""):
+        return (f"{obs.title or 'The app'} wants you to sign in (it shows \"{el.name[:60]}\"). I don't sign in "
+                "for you — please sign in, then ask me again.")
+    hits = [e.name for e in obs.elements if e.name and _SIGN_IN.search(e.name) and len(e.name) < 60]
+    controls = [e for e in obs.elements if e.interactive]
+    if len(hits) >= 2 and len(controls) <= 25:            # a login page, not a full app that mentions a password
+        return (f"{obs.title or 'The app'} isn't signed in (it shows: {'; '.join(hits[:3])}). Please sign in, "
+                "then ask me again.")
+    return ""
+
+
+def _exe(hwnd: int) -> str:
+    try:
+        return uia.window_exe(hwnd) if hwnd else ""
+    except Exception:
+        return ""
+
+
+def point_element(obs: Observation, x: int, y: int) -> Optional[Element]:
+    """The smallest control under screen point (x, y), or None."""
+    hits = [e for e in obs.elements
+            if e.box[0] <= x <= e.box[0] + e.box[2] and e.box[1] <= y <= e.box[1] + e.box[3]]
+    return min(hits, key=lambda e: e.box[2] * e.box[3]) if hits else None
 
 
 def risk_of(decision: Dict[str, Any], el: Optional[Element], obs: Observation, last_typed: Optional[Step]) -> str:
-    """Why this action needs the owner's yes (a one-line description), or "" when it's an ordinary step."""
+    """Why this action needs the owner's yes (a one-line description), or "" when it's an ordinary step.
+
+    Safety incident 2026-10-29 (live dry runs): two test lines reached the owner's own Telegram "Saved
+    Messages" without approval — (1) Enter after text had landed in the message box was not treated as a
+    send because neither the title nor the field said so; (2) a coordinate click hit Telegram's UNNAMED send
+    arrow and coordinate clicks were never checked. So now: Enter after typing asks unless the field is a
+    known search box; unnamed buttons and unidentifiable coordinate clicks ask while text is pending."""
     action = decision.get("action", "")
-    if action in ("click", "double_click") and el is not None and _RISKY_WORDS.search(el.name or ""):
-        return f"click \"{el.name[:80]}\""
+    pending = last_typed is not None and last_typed.role != fields.SEARCH
+    # a messaging app (by title OR program: Telegram titles its window with the chat name) may hold a draft
+    # from before this run, so its send controls are treated as live even with nothing typed now
+    messaging = bool(_MESSAGING_APPS.search(obs.title or "") or _MESSAGING_APPS.search(_exe(obs.hwnd)))
+    searched_last = last_typed is not None and last_typed.role == fields.SEARCH
+    if action in ("click", "double_click", "click_xy"):
+        if el is not None and _RISKY_WORDS.search(el.name or ""):
+            return f"click \"{el.name[:80]}\""
+        if (pending or (messaging and not searched_last)) and (el is None or not el.name.strip()):
+            what = "an unlabelled button" if el is not None else "a spot on the screen I can't identify"
+            typed = f" while \"{last_typed.text[:80]}\" is typed" if last_typed is not None else ""
+            return f"click {what}{typed} (it may be Send)"
     if action == "key":
         keys = _norm_keys(decision.get("keys", ""))
         if keys in _RISKY_KEYS:
             return f"press {keys}"
-        if keys == "enter" and last_typed is not None:
-            field_name = last_typed.target or ""
-            if _SEARCH_FIELD.search(field_name) and not _MESSAGE_FIELD.search(field_name):
-                return ""
-            if _MESSAGE_FIELD.search(field_name) or _MESSAGING_APPS.search(obs.title):
-                return f"press Enter to send \"{last_typed.text[:120]}\""
+        if keys in ("enter", "shift+enter", "alt+enter") and (last_typed is not None or messaging):
+            if searched_last:
+                return ""                                    # Enter in a known search box finds; it sends nothing
+            what = f"after typing \"{last_typed.text[:120]}\"" if last_typed is not None else "in a messaging app"
+            return f"press Enter {what} (this may send it)"
     return laya_risk(decision, el, obs, last_typed)
 
 
@@ -132,7 +194,9 @@ def laya_risk(decision: Dict[str, Any], el: Optional[Element], obs: Observation,
     ADD an approval, never remove one; off or unsure → no extra question."""
     action = decision.get("action", "")
     keys = _norm_keys(decision.get("keys", ""))
-    if not ((action in ("click", "double_click") and el is not None and el.name) or (action == "key" and keys == "enter")):
+    # buttons only: rows, tabs and list items are navigation (live run: "All chats" was flagged as final)
+    if not ((action in ("click", "double_click") and el is not None and el.name and el.kind in ("button", "split button"))
+            or (action == "key" and keys == "enter")):
         return ""
     from tom_core import decide
     what = f"click the {el.kind} \"{el.name[:100]}\"" if action != "key" and el is not None else "press Enter"
@@ -140,7 +204,7 @@ def laya_risk(decision: Dict[str, Any], el: Optional[Element], obs: Observation,
              + (f" Text just typed: \"{last_typed.text[:150]}\" into \"{last_typed.target[:60]}\"." if last_typed else ""))
     p = decide.yes_no(state, "Will this action send, post, pay, buy, delete, submit or share something, "
                              "so that it cannot be undone?", context="screen:risk")
-    return f"{what} (my decision model flagged it as final)" if p is not None and p >= 0.75 else ""
+    return f"{what} (my decision model flagged it as final)" if p is not None and p >= 0.85 else ""
 
 
 def laya_done(goal: str, obs: Observation) -> Optional[float]:
@@ -201,6 +265,17 @@ class Hands:
             return False
 
 
+def step_schema(obs: Observation) -> Dict[str, Any]:
+    """The answer format for this screen: no click_xy when there are numbered controls to click (the small
+    model's coordinates mostly missed — live run 2026-10-29)."""
+    if len(obs.elements) < 5:
+        return SCHEMA
+    import copy
+    schema = copy.deepcopy(SCHEMA)
+    schema["properties"]["action"]["enum"] = [a for a in ACTIONS if a != "click_xy"]
+    return schema
+
+
 def default_decide(goal: str, obs: Observation, history: List[Step], hints: str, step: int,
                    max_steps: int, model: str = "") -> Dict[str, Any]:
     """Ask the local vision model (or, with none installed, the text model on the control list)."""
@@ -215,11 +290,133 @@ def default_decide(goal: str, obs: Observation, history: List[Step], hints: str,
     kind = "messaging" if re.search(r"(send|message|text|reply|dm|chat|email|mail|tell)", goal, re.I) else "screen"
     seeing = model or model_router.vision_for(kind)
     if seeing:
-        png = obs.marked_png(896)              # measured: 896 px 7.1 s vs 1280 px 9.9 s, same choices
-        return vision.ask(prompt, [png] if png else [], model=seeing, schema=SCHEMA, system=SYSTEM,
-                          max_tokens=300, timeout=120)
+        png = obs.marked_png(MARK_WIDTH)
+        schema = step_schema(obs)
+        return vision.ask(prompt, [png] if png else [], model=seeing, schema=schema, system=SYSTEM,
+                          max_tokens=STEP_TOKENS, timeout=90)
     text_model = os.environ.get("OLLAMA_MODEL", "").strip() or "qwen3:8b"
-    return vision.ask(prompt, [], model=text_model, schema=SCHEMA, system=SYSTEM, max_tokens=300, timeout=120)
+    return vision.ask(prompt, [], model=text_model, schema=SCHEMA, system=SYSTEM, max_tokens=STEP_TOKENS, timeout=90)
+
+
+_TARGET_RX = (
+    re.compile(r"\bto\s+(?P<t>[^\"]+?)\s+(?:in|on|via|using)\s+[\w .+&'-]{2,30}\s*$", re.I),   # … to Ravi in Telegram
+    re.compile(r"\b(?:open|find|go to|search for)\s+(?:the\s+)?(?:chat|conversation|contact|group|channel)\s+"
+               r"(?:with|named|called|for)?\s*(?P<t>.+?)\s*$", re.I),
+    re.compile(r"\b(?:message|text|tell|dm|reply to|write to)\s+(?P<t>[\w@.+'-]+(?:\s+[\w@.+'-]+){0,2}?)\s+"
+               r"(?:saying|that|to say|:)", re.I),                                                     # message ravi saying …
+    re.compile(r"\bto\s+(?P<t>[^\"]+?)\s*$", re.I),                                              # … to Ravi
+)
+
+
+def goal_target(goal: str) -> str:
+    """The chat/contact a goal is about ("… to Saved Messages in Telegram" → "Saved Messages"), or ""."""
+    text = re.sub(r"\"[^\"]*\"", " ", goal or "")              # the message itself is not the target
+    for rx in _TARGET_RX:
+        m = rx.search(text)
+        if m:
+            t = re.sub(r"[.!?]+$", "", m.group("t")).strip()
+            t = re.sub(r"^(?:the|my)\s+", "", t, flags=re.I)
+            if 1 <= len(t.split()) <= 5:
+                return t
+    return ""
+
+
+def quoted_message(goal: str) -> str:
+    """The message words of a goal ('Send the message "on my way" to Ravi' → 'on my way'), or ""."""
+    import re as _re
+    m = _re.search(r"\"([^\"]+)\"", goal or "")
+    return m.group(1).strip() if m else ""
+
+
+def wrong_box(goal: str, text: str, field_role: str) -> str:
+    """Why typing `text` into a field with this role is a mistake, or "" (owner 2026-10-29: tell the search
+    box from the message box). The message never goes into a search box; a contact's name never goes into
+    a message box (that would send their name to whoever's chat is open)."""
+    msg, target = quoted_message(goal), goal_target(goal)
+    t = (text or "").strip().lower()
+    if field_role == fields.SEARCH and msg and t == msg.lower() and t != target.lower():
+        return "that's the search box — the message goes into the message box of the right chat"
+    if field_role == fields.MESSAGE and target and t == target.lower() and t != msg.lower():
+        return f"that's the message box — search for \"{target}\" in the search box first"
+    return ""
+
+
+def search_first(goal: str, obs: Observation, history: List[Step]) -> Optional[Dict[str, Any]]:
+    """If the goal names a chat/contact that isn't on screen and the app has a search box, type the name there.
+    A rule, not a guess: in the live run the small vision model wandered (Unread, All chats) instead."""
+    target = goal_target(goal)
+    if not target:
+        return None
+    want = target.lower()
+    if any(s.action == "type" and s.text.lower() == want for s in history):
+        return None                                                  # already searched for it
+    visible = [e for e in obs.elements if e.kind != "edit" and want in e.name.lower()]
+    if visible or chat_open(target, obs):
+        return None
+    for i, e in enumerate(obs.elements, 1):
+        if e.kind == "edit" and not e.password and fields.role(e, obs.window) == fields.SEARCH:
+            return {"thinking": f"'{target}' isn't on screen: searching for it", "action": "type", "element": i,
+                    "text": target}
+    return None
+
+
+def chat_open(target: str, obs: Observation) -> bool:
+    """Is the chat named `target` the one open? Its name is in the window title (Telegram) or in the header
+    band above the conversation, or the message box names it ("Type a message to Ravi" in WhatsApp)."""
+    want = (target or "").strip().lower()
+    if not want:
+        return False
+    if want in (obs.title or "").lower():
+        return True
+    header_band = obs.window[1] + obs.window[3] * 0.15
+    for e in obs.elements:
+        name = (e.name or "").lower()
+        if e.kind == "edit" and fields.role(e, obs.window) == fields.MESSAGE and want in name:
+            return True
+        if e.kind in ("text", "heading", "button") and e.box[1] < header_band and name.strip(" \u200e") == want:
+            return True
+    return False
+
+
+_PLACEHOLDER = re.compile(r"^(?:write|type) a message|^message\b|^send a message|^aa$", re.I)
+
+
+def message_box(obs: Observation, msg: str = "") -> int:
+    """The number of the open chat's message box, or 0. UI Automation first; when the app doesn't expose it
+    (Telegram, some states — live run 2026-10-29), the OCR-read placeholder ("Write a message...") or the
+    draft holding `msg` along the bottom of the chat stands in for it (clicking it focuses the box)."""
+    for i, e in enumerate(obs.elements, 1):
+        if e.kind == "edit" and not e.password and fields.role(e, obs.window) == fields.MESSAGE:
+            return i
+    bottom = obs.window[1] + obs.window[3] * 0.8
+    for i, e in enumerate(obs.elements, 1):
+        if e.source == "ocr" and e.box[1] > bottom and (
+                _PLACEHOLDER.search(e.name.strip()) or (msg and msg.lower()[:30] in e.name.lower())):
+            return i
+    return 0
+
+
+def messaging_rule(goal: str, obs: Observation, history: List[Step]) -> Optional[Dict[str, Any]]:
+    """The last mile of sending a chat message, as rules: in the right chat, type the goal's message into the
+    message box, then press Enter (which the approval gate still stops for the owner's yes). Live run
+    2026-10-29: the small vision model typed the message, then clicked around instead of pressing Enter."""
+    msg, target = quoted_message(goal), goal_target(goal)
+    if not msg or not target or not chat_open(target, obs):
+        return None
+    box = message_box(obs, msg)
+    if not box:
+        return None
+    last_type = next((s for s in reversed(history) if s.action == "type" and not s.result.startswith("not typed")), None)
+    pressed = any(s.action == "key" and s.keys == "enter" and (last_type is None or s.n > last_type.n) for s in history)
+    in_box = obs.elements[box - 1]
+    already = msg.lower() in f"{in_box.value} {in_box.name}".lower()        # e.g. a draft left in the box
+    typed_now = last_type is not None and last_type.role == fields.MESSAGE and last_type.text == msg
+    if (typed_now or already) and not pressed:
+        return {"thinking": f"the message is in {target}'s message box: send it", "action": "key", "keys": "enter",
+                "_typed": msg}
+    if not already and not any(s.action == "type" and s.text == msg and s.role == fields.MESSAGE for s in history):
+        return {"thinking": f"{target}'s chat is open: typing the message", "action": "type", "element": box, "text": msg}
+    return None
 
 
 FAST_MIN_CONF = 0.6      # measured 2026-10-29: Laya was right when >= ~0.6 sure, and unsure (0.1-0.3) when wrong
@@ -254,8 +451,30 @@ def laya_fast(goal: str, obs: Observation, history: List[Step]) -> Optional[Dict
                       options, context=f"screen:click:{skills.app_key(obs.title)}", min_conf=min_conf)
     if not d:
         return None
+    # Evidence: the control must share a word with the goal ("Hima" for "open Hima's chat"). Live run
+    # 2026-10-29: for "send … to Saved Messages" Laya picked "Unread" — a confident guess with nothing in
+    # common with the request. Without shared words the vision model decides instead.
+    picked = obs.element(numbers[d.choice])
+    target = goal_target(goal)
+    msg = quoted_message(goal)
+    evidence = _content_words(target) if target else _content_words(goal.replace(msg, " ") if msg else goal)
+    # a row like "Cinema Gang, 35 new messages" once passed for "… to Saved Messages" on the word "messages":
+    # with a named target, all its words must be in the control's name
+    have = _content_words(picked.name) if picked is not None else set()
+    ok = bool(evidence) and (evidence <= have if target else bool(evidence & have))
+    if picked is None or not ok:
+        return None
     return {"thinking": f"Laya picked it ({d.confidence:.0%} sure)", "action": "click",
             "element": numbers[d.choice], "fast": True}
+
+
+_STOP_WORDS = {"the", "a", "an", "to", "in", "on", "of", "for", "and", "or", "my", "me", "with", "at", "it", "is",
+               "open", "click", "send", "message", "messages", "app", "please", "this", "that", "from", "by", "into",
+               "then", "new", "chat", "chats"}
+
+
+def _content_words(text: str) -> set:
+    return {w for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(w) > 2 and w not in _STOP_WORDS}
 
 
 class ScreenAgent:
@@ -263,11 +482,13 @@ class ScreenAgent:
                  look: Optional[Callable[[int], Observation]] = None, approve: Optional[Callable[[str, Dict], bool]] = None,
                  model: str = "", max_steps: int = 15, settle: float = 0.9, stop: Optional[threading.Event] = None,
                  trace_dir: str = "", learn: bool = True,
-                 fast: Optional[Callable[[str, Observation, List[Step]], Optional[Dict[str, Any]]]] = None):
+                 fast: Optional[Callable[[str, Observation, List[Step]], Optional[Dict[str, Any]]]] = None,
+                 rules: Optional[bool] = None):
         self._decide = decide or (lambda *a, **k: default_decide(*a, **k, model=model))
         # Laya first (System 1), the vision model when Laya isn't sure (System 2). decide= in tests means
         # "use exactly this decider", so the fast path is then off unless a fast= is given too.
         self._fast = fast if fast is not None else (None if decide is not None else laya_fast)
+        self._rules = rules if rules is not None else decide is None     # scripted tests opt in explicitly
         self._hands = hands
         self._look = look or observe.look
         self._approve = approve or _gate
@@ -277,6 +498,7 @@ class ScreenAgent:
         self.trace_dir = trace_dir
         self.learn = learn
         self._before: set = set()
+        self._opened: List[str] = []         # apps TOM opened during this run (their windows may be followed)
 
     # ── which window ───────────────────────────────────────────────────────
     def _hands_(self):
@@ -287,13 +509,13 @@ class ScreenAgent:
     def _target(self, app: str) -> int:
         """The app's window (opening the app if needed), else the front-most window that isn't TOM's."""
         if app:
-            hwnd = uia.find_window_titled(app)
+            hwnd = self._app_window(app)
             if not hwnd:
                 self._hands_().open_app(app)
                 end = time.monotonic() + 25
                 while not hwnd and time.monotonic() < end and not self.stop.is_set():
                     time.sleep(0.7)
-                    hwnd = uia.find_window_titled(app)
+                    hwnd = self._app_window(app)
             if hwnd:
                 uia.focus(hwnd)
                 time.sleep(0.6)
@@ -301,13 +523,41 @@ class ScreenAgent:
         wins = uia.top_windows()
         return wins[0][0] if wins else 0
 
+    @staticmethod
+    def _app_window(app: str) -> int:
+        """The app's own window: a title equal to / starting with the app's name first, and a browser's
+        "<app> Web" window only when asked for (the live run grabbed "Telegram Web" over Telegram Desktop)."""
+        want = app.strip().lower()
+        squashed = want.replace(" ", "")
+        # Match the program as well as the title: Telegram Desktop titles its window with the open chat's name
+        # ("(36) Cinema Gang – (6997)"), so a title search never found it (live run 2026-10-29).
+        wins = []
+        for h, t in uia.top_windows():
+            exe = uia.window_exe(h)
+            by_exe = bool(exe) and (squashed in exe.replace(" ", "") or exe.split(".")[0] == squashed)
+            if want in t.lower() or by_exe:
+                wins.append((h, t, by_exe))
+        if not wins:
+            return 0
+
+        def rank(item):
+            t, by_exe = item[1].lower(), item[2]
+            web = not by_exe and ("web" in t.split() or "- google chrome" in t or "- brave" in t
+                                  or "- microsoft edge" in t) and "web" not in want
+            return (web, not (by_exe or t == want or t.startswith(want) or t.endswith(f"- {want}")), len(t))
+        best = min(wins, key=rank)
+        return 0 if rank(best)[0] else best[0]      # only web windows: open the desktop app instead
+
     def _follow(self, hwnd: int) -> int:
         """Keep working in the app: follow a dialog or window it opened (same process, or a window that
         appeared during this run); never TOM's own window, and never an unrelated app the owner is using."""
         fg = uia.foreground()
         if fg and fg != hwnd and uia.window_pid(fg) != os.getpid() and uia.window_title(fg).strip():
             same_app = hwnd and uia.window_pid(fg) == uia.window_pid(hwnd)
-            if same_app or fg not in self._before:
+            exe = uia.window_exe(fg)
+            opened_now = fg not in self._before and any(a.replace(" ", "") in exe for a in self._opened if exe)
+            # live run 2026-10-29: following "any new foreground window" walked into the owner's Chrome/Gmail
+            if same_app or opened_now:
                 return fg
         if hwnd and fg != hwnd:
             uia.focus(hwnd)
@@ -353,7 +603,9 @@ class ScreenAgent:
                 break
             decision = None
             last_fast_failed = bool(history) and history[-1].thinking.startswith("Laya") and history[-1].changed is False
-            if self._fast is not None and not last_fast_failed:
+            if self._rules:
+                decision = messaging_rule(goal, obs, history) or search_first(goal, obs, history)
+            if decision is None and self._fast is not None and not last_fast_failed:
                 try:
                     decision = self._fast(goal, obs, history)
                 except Exception:
@@ -392,10 +644,34 @@ class ScreenAgent:
                 step.result = f"unknown action '{action}'"
                 history.append(step)
                 continue
+            wall = sign_in_wall(goal, obs, el)
+            if wall:
+                history.append(step)
+                result = RunResult("needs_input", wall)
+                break
+            ocr_box = el is not None and el.source == "ocr" and message_box(obs, quoted_message(goal)) == \
+                obs.elements.index(el) + 1
+            if action == "type" and el is not None and el.kind not in ("edit", "document", "combo box") and not ocr_box:
+                step.result = f"not typed: \"{el.name[:40]}\" is a {el.kind}, not a text field"
+                history.append(step)
+                continue
+            if action == "type" and el is not None:
+                step.role = fields.MESSAGE if ocr_box else fields.role(el, obs.window)
+                why = wrong_box(goal, text, step.role)
+                if why:
+                    step.result = f"not typed: {why}"
+                    history.append(step)
+                    continue
             if action == "type" and el is not None and el.password:
                 history.append(step)
                 result = RunResult("needs_input", "That's a password field — I don't type passwords. Please enter it yourself, then ask me to continue.")
                 break
+            if decision.get("_typed") and last_typed is None:
+                last_typed = Step(n=n, action="type", target="message box", text=decision["_typed"], role=fields.MESSAGE)
+            if action == "click_xy":
+                px, py = self._xy(decision, obs)
+                el = point_element(obs, px, py)
+                step.target = el.name if el is not None else f"({px}, {py})"
             risk = risk_of(decision, el, obs, last_typed)
             if risk:
                 summary = (f"TOM wants to {risk} in \"{obs.title}\".\nGoal: {goal}"
@@ -408,9 +684,20 @@ class ScreenAgent:
                     break
             step.result = self._act(step, decision, el, obs)
             history.append(step)
+            if risk and last_typed is not None and last_typed.role == fields.MESSAGE:
+                sent_text = last_typed.text
+                time.sleep(self.settle)
+                after = self._look(hwnd)
+                if self._shows_sent(after, sent_text):
+                    # the approved message is now in the chat: finished — no more clicking around
+                    # (live run 2026-10-29 kept clicking for three steps after the send)
+                    history.append(Step(n=n + 1, action="done", text="the message shows in the chat"))
+                    result = RunResult("success", f"Sent \"{sent_text[:80]}\" in {after.title} — I can see it in the chat.",
+                                       verified=True)
+                    break
             if action == "type":
                 last_typed = step
-            elif action == "key" and step.keys == "enter":
+            elif (action == "key" and step.keys == "enter") or risk:
                 last_typed = None
             time.sleep(self.settle if action != "wait" else 2.0)
         if result is None:
@@ -418,6 +705,31 @@ class ScreenAgent:
         result.steps, result.app, result.trace_dir = history, app_title, self.trace_dir
         self._learn(app or app_title, goal, result)
         return result
+
+    @staticmethod
+    def _xy(decision: Dict[str, Any], obs: Observation) -> tuple:
+        """Screen point for a click_xy: the model saw the window scaled to at most MARK_WIDTH px wide."""
+        shown_w = min(MARK_WIDTH, obs.image.width) if obs.image is not None else obs.window[2]
+        scale = obs.window[2] / max(1, shown_w)
+        try:
+            dx, dy = int(decision.get("x") or 0), int(decision.get("y") or 0)
+        except (TypeError, ValueError):
+            dx, dy = 0, 0
+        return obs.window[0] + int(dx * scale), obs.window[1] + int(dy * scale)
+
+    @staticmethod
+    def _shows_sent(obs: Observation, text: str) -> bool:
+        """Is `text` on screen outside every text field (a chat bubble or the chat list's preview)?"""
+        want = " ".join((text or "").split()).lower()[:40]
+        if not want:
+            return False
+        boxes = [e.box for e in obs.elements if e.kind == "edit"]
+
+        def inside(e):
+            cx, cy = e.center
+            return any(x <= cx <= x + w and y <= cy <= y + h for x, y, w, h in boxes)
+        return any(e.kind != "edit" and not inside(e) and want in " ".join(e.name.split()).lower()
+                   for e in obs.elements)
 
     def _act(self, step: Step, decision: Dict[str, Any], el: Optional[Element], obs: Observation) -> str:
         hands = self._hands_()
@@ -429,11 +741,7 @@ class ScreenAgent:
             ok = hands.click(x, y, button="right" if action == "right_click" else "left", double=action == "double_click")
             return "" if ok else "the click was refused"
         if action == "click_xy":
-            # the model saw the window scaled down to at most 1280 px wide (Observation.marked_png)
-            shown_w = min(1280, obs.image.width) if obs.image is not None else obs.window[2]
-            scale = obs.window[2] / max(1, shown_w)
-            x = obs.window[0] + int(int(decision.get("x") or 0) * scale)
-            y = obs.window[1] + int(int(decision.get("y") or 0) * scale)
+            x, y = self._xy(decision, obs)
             if not (obs.window[0] <= x <= obs.window[0] + obs.window[2] and obs.window[1] <= y <= obs.window[1] + obs.window[3]):
                 return "that position is outside the window"
             return "" if hands.click(x, y) else "the click was refused"
@@ -452,6 +760,7 @@ class ScreenAgent:
             x, y = el.center if el is not None else (obs.window[0] + obs.window[2] // 2, obs.window[1] + obs.window[3] // 2)
             return "" if hands.scroll(-5 if action == "scroll_down" else 5, x, y) else "scrolling was refused"
         if action == "open_app":
+            self._opened.append(step.text.strip().lower())
             return "" if hands.open_app(step.text) else f"couldn't open {step.text}"
         return ""
 

@@ -30,6 +30,24 @@ def _run_ps(script: str, timeout: int = 10) -> str:
         return ""
 
 
+_SIDE_SHORTCUTS = ("uninstall", "help", "readme", "documentation", "release notes", "website", "web", "manual",
+                   "safe mode", "updater", "settings", "license")
+
+
+def best_shortcut(query: str, paths: List[str]) -> Optional[str]:
+    """The shortcut that IS the app: exact name, then a name starting with the query, then the shortest —
+    and uninstallers, help pages and "<app> Web" browser shortcuts only when nothing else matches."""
+    q = query.lower().strip()
+    if not paths:
+        return None
+
+    def rank(path: str):
+        name = os.path.splitext(os.path.basename(path))[0].lower().strip()
+        side = any(w in name.split() or (" " in w and w in name) for w in _SIDE_SHORTCUTS if w not in q.split())
+        return (side, name != q, not name.startswith(q), len(name), name)
+    return min(paths, key=rank)
+
+
 class OSTools:
     """Handles opening applications and system interactions safely.
 
@@ -162,11 +180,13 @@ class OSTools:
         return self._launch([target])
 
     def _search_start_menu(self, query: str) -> Optional[str]:
-        """Scan Start Menu .lnk files for a matching app."""
+        """Scan Start Menu .lnk files for the BEST matching app, not the first: "telegram" used to open the
+        "Telegram Web" browser shortcut (Brave Apps) because it was found before "Telegram.lnk" (2026-10-29)."""
         search_dirs = [
             os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"),
             r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
         ]
+        found: List[str] = []
         for base in search_dirs:
             if not os.path.isdir(base):
                 continue
@@ -176,8 +196,8 @@ class OSTools:
                         continue
                     name_lower = f[:-4].lower()
                     if query in name_lower or name_lower in query:
-                        return os.path.join(root, f)
-        return None
+                        found.append(os.path.join(root, f))
+        return best_shortcut(query, found)
 
     def _search_uwp_apps(self, query: str) -> Optional[str]:
         """Find UWP / Microsoft Store apps using Get-StartApps."""

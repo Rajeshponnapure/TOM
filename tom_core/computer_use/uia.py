@@ -99,6 +99,15 @@ def window_pid(hwnd: int) -> int:
     return int(pid.value)
 
 
+def window_exe(hwnd: int) -> str:
+    """The program behind a window, lower-case without ".exe" ("telegram", "whatsapp.root"), or ""."""
+    try:
+        import psutil
+        return os.path.splitext(psutil.Process(window_pid(hwnd)).name())[0].lower()
+    except Exception:
+        return ""
+
+
 _SKIP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow",
                  "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland", "XamlExplorerHostIslandWindow"}
 

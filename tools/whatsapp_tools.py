@@ -568,9 +568,9 @@ class WhatsAppTools:
             return None
         try:
             from tom_core.computer_use.agent import run_task
-            res = await asyncio.to_thread(run_task, f"Send the message \"{message}\" to {contact_name} in WhatsApp. "
-                                                    f"Open the chat named exactly {contact_name}; if several chats "
-                                                    f"match, ask which one.", "WhatsApp")
+            res = await asyncio.to_thread(run_task, f"Open the chat named exactly {contact_name} (if several chats "
+                                                    f"match, ask which one), then send the message \"{message}\" "
+                                                    f"to {contact_name} in WhatsApp", "WhatsApp")
         except Exception as exc:
             logger.info("WhatsApp on-screen route unavailable: %s", exc)
             return None

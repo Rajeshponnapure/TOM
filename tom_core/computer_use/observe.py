@@ -38,6 +38,10 @@ class Observation:
             extra = ""
             if e.kind == "edit":
                 extra = f" (contains: \"{e.value[:60]}\")" if e.value else " (empty)"
+                from tom_core.computer_use import fields
+                what = fields.label(e, self.window)
+                if what:
+                    extra += f" [{what}]"
                 if e.password:
                     extra += " [password]"
             if not e.enabled:
@@ -143,7 +147,8 @@ def _new_text(lines: Sequence[Element], controls: Sequence[Element]) -> List[Ele
             x, y, w, h = c.box
             if not (x <= cx <= x + w and y <= cy <= y + h):
                 continue
-            if c.kind not in ("document", "pane", "group") and c.interactive:
+            small = h <= max(3 * ln.box[3], 60)   # a button/tab/row, not a big container (Telegram's chat area is one
+            if c.kind not in ("document", "pane", "group") and c.interactive and small:   # "item": its composer text was lost)
                 covered = True                    # a button/tab/row already names what is drawn on it
                 break
             name = c.name.lower()
@@ -180,6 +185,12 @@ def look(hwnd: int, *, with_image: bool = True, with_ocr: bool = True, snapshot:
     elif extra:
         elements = controls + extra
         source = "uia+ocr"
+    # the window frame (Minimize/Maximize/Close/System menu) is never a step toward a goal — in a live run the
+    # vision model picked "Close" on Telegram (2026-10-29); closing an app is an explicit request, not a click
+    frame_band = window[1] + 60
+    elements = [e for e in elements if not (e.box[1] < frame_band and (
+        (e.kind == "button" and e.name.lower() in ("minimize", "minimise", "maximize", "maximise", "restore", "close"))
+        or (e.kind == "menu item" and e.name.lower() == "system")))]
     # interactive controls first (that's what gets acted on), then plain text for context
     elements = sorted(elements, key=lambda e: (0 if e.interactive or e.source == "ocr" else 1,
                                                e.box[1] // 8, e.box[0]))[:MAX_ELEMENTS]

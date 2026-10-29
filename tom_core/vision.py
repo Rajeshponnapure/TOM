@@ -66,7 +66,7 @@ def _thinks(model: str) -> bool:
 
 
 def ask(prompt: str, images: Sequence[bytes] = (), *, model: str = "", schema: Optional[dict] = None,
-        system: str = "", max_tokens: int = 400, temperature: float = 0.1, timeout: float = 90.0) -> Any:
+        system: str = "", max_tokens: int = -1, temperature: float = 0.1, timeout: float = 90.0) -> Any:
     """Ask the vision model. Returns the text, or the parsed JSON object when `schema` is given.
     Raises RuntimeError when no vision model is installed or the answer is empty/unparsable."""
     model = model or vision_model()
